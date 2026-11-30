@@ -1,0 +1,8 @@
+.git
+**/bin
+**/obj
+**/TestResults
+**/appsettings.Local.json
+.env
+.env.*
+tests

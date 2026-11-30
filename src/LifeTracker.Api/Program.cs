@@ -1,0 +1,168 @@
+using FluentValidation;
+using LifeTracker.Api.DTOs;
+using LifeTracker.Api.Synchronization;
+using LifeTracker.Api.Validators;
+using System.Net;
+using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
+using LifeTracker.Api.Authentication;
+using LifeTracker.Api.Common;
+using LifeTracker.Api.Data;
+using LifeTracker.Api.Models;
+using LifeTracker.Api.Services;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi;
+
+var builder = WebApplication.CreateBuilder(args);
+var config = builder.Configuration;
+var connection = config.GetConnectionString("DefaultConnection");
+if (string.IsNullOrWhiteSpace(connection))
+    throw new InvalidOperationException("Configure ConnectionStrings__DefaultConnection.");
+
+var jwt = JwtSettings.Read(config);
+EmailSettings.Read(config, builder.Environment.IsDevelopment());
+builder.WebHost.ConfigureKestrel(server => server.Limits.MaxRequestBodySize = 1_048_576);
+builder.Services.AddSingleton(jwt);
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<TokenIssuer>();
+builder.Services.AddSingleton<AccountEmail>();
+builder.Services.AddScoped<IPasswordHasher<User>, PasswordHasher<User>>();
+builder.Services.AddScoped<AccountsService>();
+builder.Services.AddScoped<WorkService>();
+builder.Services.AddScoped<TimerService>();
+builder.Services.AddScoped<SyncService>();
+builder.Services.AddSingleton<IValidator<ActivityInput>, ActivityValidator>();
+
+builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connection));
+builder.Services.AddHealthChecks().AddCheck<DatabaseHealth>("postgresql", tags: ["ready"]);
+builder.Services.AddExceptionHandler<ApiExceptionHandler>();
+builder.Services.AddProblemDetails(options => options.CustomizeProblemDetails = context =>
+{
+    context.ProblemDetails.Extensions.TryAdd("traceId", context.HttpContext.TraceIdentifier);
+    context.ProblemDetails.Extensions.TryAdd("errorCode", context.ProblemDetails.Status switch
+    {
+        400 => "validation_error", 401 => "unauthorized", 403 => "forbidden", 404 => "not_found",
+        429 => "rate_limited", _ => "http_error"
+    });
+    context.ProblemDetails.Extensions.TryAdd("errors",
+        context.ProblemDetails is ValidationProblemDetails validation ? validation.Errors : new Dictionary<string, string[]>());
+});
+builder.Services.AddControllers().AddJsonOptions(options =>
+    options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter(allowIntegerValues: false)));
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen(options =>
+{
+    options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+    {
+        Type = SecuritySchemeType.Http, Scheme = "bearer", BearerFormat = "JWT"
+    });
+    options.OperationFilter<BearerOperationFilter>();
+});
+builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
+{
+    var origins = config.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+    policy.WithOrigins(origins).AllowAnyHeader().AllowAnyMethod();
+}));
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    foreach (var proxy in config.GetSection("ReverseProxy:KnownProxies").Get<string[]>() ?? [])
+        options.KnownProxies.Add(IPAddress.Parse(proxy));
+});
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
+{
+    options.MapInboundClaims = false;
+    options.IncludeErrorDetails = false;
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidateIssuer = true, ValidIssuer = jwt.Issuer,
+        ValidateAudience = true, ValidAudience = jwt.Audience,
+        ValidateLifetime = true, ClockSkew = TimeSpan.FromSeconds(15),
+        ValidateIssuerSigningKey = true, IssuerSigningKey = new SymmetricSecurityKey(jwt.Key),
+        ValidAlgorithms = [SecurityAlgorithms.HmacSha256]
+    };
+    options.Events = new JwtBearerEvents
+    {
+        OnTokenValidated = async context =>
+        {
+            if (!Guid.TryParse(context.Principal?.FindFirst("sub")?.Value, out var user) ||
+                !Guid.TryParse(context.Principal?.FindFirst("sid")?.Value, out var session) ||
+                !Guid.TryParse(context.Principal?.FindFirst("device")?.Value, out var device))
+            {
+                context.Fail("Invalid session.");
+                return;
+            }
+
+            var db = context.HttpContext.RequestServices.GetRequiredService<AppDbContext>();
+            var now = context.HttpContext.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow();
+            if (!await db.Sessions.AnyAsync(x => x.Id == session && x.UserId == user && x.DeviceId == device &&
+                x.RevokedAt == null && x.ExpiresAt > now, context.HttpContext.RequestAborted))
+                context.Fail("Invalid session.");
+        }
+    };
+});
+builder.Services.AddAuthorization();
+builder.Services.AddHttpsRedirection(options => options.HttpsPort = 443);
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("auth", context => RateLimitPartition.GetSlidingWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new SlidingWindowRateLimiterOptions
+        {
+            PermitLimit = 30, Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 6
+        }));
+    options.AddPolicy("sync", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.User.FindFirst("sub")?.Value ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 60, Window = TimeSpan.FromMinutes(1) }));
+});
+
+var app = builder.Build();
+if (args.Contains("--migrate", StringComparer.Ordinal))
+{
+    await using var scope = app.Services.CreateAsyncScope();
+    await scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.MigrateAsync();
+    return;
+}
+
+app.UseForwardedHeaders();
+app.UseExceptionHandler();
+app.UseStatusCodePages();
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI();
+}
+else
+{
+    app.UseHsts();
+    app.UseHttpsRedirection();
+}
+app.UseCors();
+app.UseAuthentication();
+app.UseRateLimiter();
+app.UseAuthorization();
+app.MapControllers();
+app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
+app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
+await app.RunAsync();
+
+public partial class Program;
+
+internal sealed class DatabaseHealth(IServiceScopeFactory scopes) : IHealthCheck
+{
+    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken ct = default)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        return await db.Database.CanConnectAsync(ct) ? HealthCheckResult.Healthy() : HealthCheckResult.Unhealthy();
+    }
+}
