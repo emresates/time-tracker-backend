@@ -10,14 +10,18 @@ using Npgsql;
 namespace LifeTracker.Api.Services;
 
 public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswordHasher<User> hasher,
-    JwtSettings jwt, TokenIssuer tokens, AccountEmail email)
+    JwtSettings jwt, TokenIssuer tokens, AccountEmail email, AccountThrottle throttle)
 {
+    // A client that lost the response to a refresh may retry with the same token for this long without losing its session.
+    public static readonly TimeSpan RefreshRetryWindow = TimeSpan.FromSeconds(20);
+
     private static readonly User DummyUser = new() { Email = "", NormalizedEmail = "", Username = "", DisplayName = "" };
     private static readonly string DummyHash = new PasswordHasher<User>().HashPassword(DummyUser, TokenIssuer.NewSecret());
 
     public async Task RegisterAsync(RegisterRequest request, CancellationToken ct)
     {
         var normalized = Normalize(request.Email);
+        throttle.Acquire(AccountAction.Register, normalized);
         if (await db.Users.AnyAsync(x => x.NormalizedEmail == normalized, ct))
         {
             hasher.HashPassword(DummyUser, request.Password);
@@ -44,7 +48,7 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
             return;
         }
         if (secret is not null)
-            await email.SendAsync(user.Email, AccountTokenPurpose.VerifyEmail, secret, ct);
+            email.Enqueue(user.Email, AccountTokenPurpose.VerifyEmail, secret);
     }
 
     public async Task<TokenPair> LoginAsync(LoginRequest request, CancellationToken ct)
@@ -53,16 +57,23 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
             throw ApiException.Invalid("DeviceId must be a non-empty UUID.");
 
         var normalized = Normalize(request.Email);
+        throttle.Acquire(AccountAction.Login, normalized);
         var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.NormalizedEmail == normalized, ct);
         if (user is null)
         {
             hasher.VerifyHashedPassword(DummyUser, DummyHash, request.Password);
+            throttle.LoginFailed(normalized);
             throw ApiException.Unauthorized();
         }
 
         await using var transaction = await db.BeginUserWriteAsync(user.Id, ct);
         user = await db.Users.SingleOrDefaultAsync(x => x.Id == user.Id, ct) ?? throw ApiException.Unauthorized();
-        var verification = VerifyPassword(user, request.Password);
+        var verification = hasher.VerifyHashedPassword(user, user.PasswordHash, request.Password);
+        if (verification == PasswordVerificationResult.Failed)
+        {
+            throttle.LoginFailed(normalized);
+            throw ApiException.Unauthorized();
+        }
         var now = clock.GetUtcNow();
         if (verification == PasswordVerificationResult.SuccessRehashNeeded)
         {
@@ -80,6 +91,7 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
         var pair = Rotate(session, now);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
+        throttle.LoginSucceeded(normalized);
         return pair;
     }
 
@@ -95,13 +107,28 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
         await using var transaction = await db.BeginUserWriteAsync(identity.UserId, ct);
         var sessionRow = await db.Sessions.SingleOrDefaultAsync(x => x.Id == identity.SessionId, ct)
             ?? throw ApiException.Unauthorized();
-        var tokenRow = await db.RefreshTokens.SingleAsync(x => x.Id == identity.Id, ct);
+        // A concurrent retry may have invalidated this token while we waited for the user lock.
+        var tokenRow = await db.RefreshTokens.SingleOrDefaultAsync(x => x.Id == identity.Id, ct)
+            ?? throw ApiException.Unauthorized();
         var now = clock.GetUtcNow();
         if (sessionRow.RevokedAt.HasValue || sessionRow.ExpiresAt <= now)
             throw ApiException.Unauthorized();
 
-        if (tokenRow.RedeemedAt.HasValue)
+        if (tokenRow.RedeemedAt is { } redeemedAt)
         {
+            // Retry after a lost response: the token redeemed last in this session, presented again shortly after.
+            // Issue a fresh pair and delete the unredeemed successor from the lost response, so the session keeps a single
+            // live refresh token. Any other reuse is treated as theft and revokes the session.
+            if (now - redeemedAt <= RefreshRetryWindow &&
+                !await db.RefreshTokens.AnyAsync(x => x.SessionId == sessionRow.Id && x.Id != tokenRow.Id && x.RedeemedAt >= redeemedAt, ct))
+            {
+                await db.RefreshTokens.Where(x => x.SessionId == sessionRow.Id && x.RedeemedAt == null).ExecuteDeleteAsync(ct);
+                var retry = Rotate(sessionRow, now);
+                await db.SaveChangesAsync(ct);
+                await transaction.CommitAsync(ct);
+                return retry;
+            }
+
             sessionRow.RevokedAt = now;
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
@@ -133,10 +160,12 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
 
     public async Task RequestEmailAsync(string address, AccountTokenPurpose purpose, CancellationToken ct)
     {
+        var normalized = Normalize(address);
+        throttle.Acquire(purpose == AccountTokenPurpose.VerifyEmail ? AccountAction.VerifyEmail : AccountAction.ResetPassword,
+            normalized);
         if (!email.Enabled)
             return;
 
-        var normalized = Normalize(address);
         var id = await db.Users.Where(x => x.NormalizedEmail == normalized).Select(x => (Guid?)x.Id).SingleOrDefaultAsync(ct);
         if (id is null)
             return;
@@ -155,7 +184,7 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
         var secret = AddAccountToken(user.Id, purpose, now);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        await email.SendAsync(user.Email, purpose, secret, ct);
+        email.Enqueue(user.Email, purpose, secret);
     }
 
     public async Task RedeemEmailAsync(string token, AccountTokenPurpose purpose, string? password, CancellationToken ct)

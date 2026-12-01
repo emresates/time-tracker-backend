@@ -1,12 +1,16 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Threading.Channels;
 using LifeTracker.Api.Authentication;
 using LifeTracker.Api.Common;
 using LifeTracker.Api.Data;
 using LifeTracker.Api.DTOs;
 using LifeTracker.Api.Models;
+using LifeTracker.Api.Services;
+using LifeTracker.Api.Synchronization;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -25,6 +29,7 @@ public sealed class ApiFixture : IAsyncLifetime
     private readonly Dictionary<string, string?> previous = new();
     public WebApplicationFactory<Program> App { get; private set; } = null!;
     public TestClock Clock { get; } = new();
+    public TestMailbox Mail { get; } = new();
 
     public async Task InitializeAsync()
     {
@@ -33,10 +38,17 @@ public sealed class ApiFixture : IAsyncLifetime
         SetEnvironment("Jwt__Issuer", "integration-tests");
         SetEnvironment("Jwt__Audience", "integration-tests");
         SetEnvironment("Jwt__SigningKey", TokenIssuer.NewSecret());
+        SetEnvironment("Email__Host", "smtp.invalid");
+        SetEnvironment("Email__FromAddress", "noreply@example.com");
+        SetEnvironment("Email__PublicBaseUrl", "https://links.example.com");
+        SetEnvironment("AppLinks__AppleAppId", "ABCDE12345.com.example.lifetracker");
+        SetEnvironment("AppLinks__AndroidPackage", "com.example.lifetracker");
+        SetEnvironment("AppLinks__AndroidSha256Fingerprints", "AA:BB:CC");
         App = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder.UseEnvironment("Development")
             .ConfigureServices(services =>
             {
                 services.Replace(ServiceDescriptor.Singleton<TimeProvider>(Clock));
+                services.Replace(ServiceDescriptor.Singleton<IEmailTransport>(Mail));
                 // Tokens are issued on the test clock, so their lifetime must be checked on it too; otherwise every
                 // login after a test advances the clock gets a token that is "not valid yet" by the real clock.
                 services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, options =>
@@ -50,6 +62,10 @@ public sealed class ApiFixture : IAsyncLifetime
         await using var scope = App.Services.CreateAsyncScope();
         await scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.MigrateAsync();
     }
+
+    /// <summary>A client whose requests come from the given address, so tests do not share the per-IP auth budget.</summary>
+    public HttpClient CreateClient(IPAddress address) =>
+        new(App.Server.CreateHandler(context => context.Connection.RemoteIpAddress = address)) { BaseAddress = App.Server.BaseAddress };
 
     public async Task DisposeAsync()
     {
@@ -65,6 +81,28 @@ public sealed class ApiFixture : IAsyncLifetime
         previous[key] = Environment.GetEnvironmentVariable(key);
         Environment.SetEnvironmentVariable(key, value);
     }
+}
+
+/// <summary>Captures queued account emails; tests await the next message for an address.</summary>
+public sealed class TestMailbox : IEmailTransport
+{
+    private readonly ConcurrentDictionary<string, Channel<OutgoingEmail>> boxes = new(StringComparer.OrdinalIgnoreCase);
+
+    public Task SendAsync(OutgoingEmail email, CancellationToken ct)
+    {
+        Box(email.To).Writer.TryWrite(email);
+        return Task.CompletedTask;
+    }
+
+    public async Task<OutgoingEmail> NextAsync(string address)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        return await Box(address).Reader.ReadAsync(timeout.Token);
+    }
+
+    public bool IsEmpty(string address) => Box(address).Reader.Count == 0;
+
+    private Channel<OutgoingEmail> Box(string address) => boxes.GetOrAdd(address, _ => Channel.CreateUnbounded<OutgoingEmail>());
 }
 
 public sealed class TestClock : TimeProvider
@@ -101,6 +139,7 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
         var original = await LoginNewAsync(client, Guid.NewGuid());
         var rotated = await PostAsync<TokenPair>(client, "auth/refresh", new TokenRequest(original.RefreshToken));
         Assert.NotEqual(original.RefreshToken, rotated.RefreshToken);
+        fixture.Clock.Advance((long)AccountsService.RefreshRetryWindow.TotalSeconds + 1);
         var replay = await client.PostAsJsonAsync("api/v1/auth/refresh", new TokenRequest(original.RefreshToken), Json);
         Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
 
@@ -368,6 +407,234 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
         Assert.Equal([false, false, true], feed.Items.Where(x => x.EntityId == id).OrderBy(x => x.Cursor).Select(x => x.Deleted));
         Assert.All(feed.Items.Where(x => x.EntityId == id), x => Assert.Equal("DayTemplate", x.EntityType));
         Assert.Empty((await ReadAsync<Page<DayTemplateView>>(await owner.GetAsync("api/v1/planner/templates"))).Items);
+    }
+
+    [Fact]
+    public async Task SyncPushValidatesPayloadsWithTheRestRules()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        var device = Guid.NewGuid();
+        await LoginNewAsync(client, device);
+        var profile = await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"));
+        SyncMutation Create(string type, object payload) => new(Guid.NewGuid(), type, Guid.NewGuid(), MutationOperation.Create, 0,
+            JsonSerializer.SerializeToElement(payload, Json), null, device);
+        var now = fixture.Clock.GetUtcNow();
+
+        // Invalid mutations fail one by one with validation_error; the valid one in the same batch is still applied.
+        var results = await PushAsync(client,
+            Create("Category", new CategoryInput(new string('x', 121))),
+            Create("Category", new { name = (string?)null }),
+            Create("Category", new { description = "no name" }),
+            Create("Category", new CategoryInput("Icon", Icon: new string('x', 81))),
+            Create("Project", new ProjectInput("Project", EstimatedDurationSeconds: -1)),
+            Create("ProjectTask", new { title = (string?)null, projectId = Guid.NewGuid() }),
+            Create("TimeEntry", new { startedAt = now.AddHours(-1), endedAt = now, activity = (object?)null }),
+            Create("TimeEntry", new TimeEntryInput(now.AddHours(-1), now, new ActivityInput(Description: new string('x', 4001)))),
+            Create("Category", new CategoryInput("Valid")));
+        Assert.Equal(9, results.Length);
+        Assert.All(results[..^1], x =>
+        {
+            Assert.False(x.Applied);
+            Assert.Equal("validation_error", x.ErrorCode);
+        });
+        Assert.True(results[^1].Applied, results[^1].Detail);
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            Assert.Equal(1, await db.Categories.CountAsync(x => x.UserId == profile.Id));
+            Assert.Equal(0, await db.Projects.CountAsync(x => x.UserId == profile.Id));
+            Assert.Equal(1, await db.MutationReceipts.CountAsync(x => x.UserId == profile.Id));
+        }
+
+        // REST applies the same attribute rules through MVC model validation.
+        var longName = await client.PostAsJsonAsync("api/v1/categories",
+            new CreateResource<CategoryInput>(null, new(new string('x', 121))), Json);
+        Assert.Equal(HttpStatusCode.BadRequest, longName.StatusCode);
+        var negative = await client.PostAsJsonAsync("api/v1/projects",
+            new CreateResource<ProjectInput>(null, new("Project", EstimatedDurationSeconds: -1)), Json);
+        Assert.Equal(HttpStatusCode.BadRequest, negative.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync("api/v1/categories?pageNumber=10001")).StatusCode);
+    }
+
+    [Fact]
+    public async Task RefreshRetryWithinTheGraceWindowKeepsTheSession()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        var original = await LoginNewAsync(client, Guid.NewGuid());
+        var lost = await PostAsync<TokenPair>(client, "auth/refresh", new TokenRequest(original.RefreshToken));
+        var retry = await PostAsync<TokenPair>(client, "auth/refresh", new TokenRequest(original.RefreshToken));
+        Assert.NotEqual(lost.RefreshToken, retry.RefreshToken);
+        Assert.Equal(original.SessionId, retry.SessionId);
+
+        // The pair from the lost response is gone; the retried pair keeps working.
+        var stale = await client.PostAsJsonAsync("api/v1/auth/refresh", new TokenRequest(lost.RefreshToken), Json);
+        Assert.Equal(HttpStatusCode.Unauthorized, stale.StatusCode);
+        var next = await PostAsync<TokenPair>(client, "auth/refresh", new TokenRequest(retry.RefreshToken));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", next.AccessToken);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("api/v1/users/me")).StatusCode);
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            Assert.Null((await db.Sessions.SingleAsync(x => x.Id == original.SessionId)).RevokedAt);
+            Assert.Equal(1, await db.RefreshTokens.CountAsync(x => x.SessionId == original.SessionId && x.RedeemedAt == null));
+        }
+
+        // Once a newer token has been redeemed, the old one is no longer a retry: reuse revokes the session.
+        var replay = await client.PostAsJsonAsync("api/v1/auth/refresh", new TokenRequest(original.RefreshToken), Json);
+        Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("api/v1/users/me")).StatusCode);
+    }
+
+    [Fact]
+    public async Task AccountLimitsHoldAcrossClientAddresses()
+    {
+        var email = NewEmail();
+        using (var client = fixture.CreateClient(NextAddress()))
+            Assert.Equal(HttpStatusCode.Accepted, (await client.PostAsJsonAsync("api/v1/auth/register",
+                new RegisterRequest(email, Password, "tracker", "Tracker"), Json)).StatusCode);
+
+        async Task<HttpResponseMessage> Login(string address, string password)
+        {
+            using var client = fixture.CreateClient(NextAddress());
+            return await client.PostAsJsonAsync("api/v1/auth/login", new LoginRequest(address, password, Guid.NewGuid(), "Phone"), Json);
+        }
+
+        // Every attempt comes from a new IP, so only the per-account counter can stop it. Unknown addresses behave the same.
+        var unknown = NewEmail();
+        foreach (var address in new[] { email, unknown })
+        {
+            for (var i = 0; i < AccountThrottle.MaxFailedLogins; i++)
+                Assert.Equal(HttpStatusCode.Unauthorized, (await Login(address, "wrong-password-123")).StatusCode);
+            var locked = await Login(address, Password);
+            Assert.Equal(HttpStatusCode.TooManyRequests, locked.StatusCode);
+            Assert.Contains("rate_limited", await locked.Content.ReadAsStringAsync());
+        }
+
+        fixture.Clock.Advance((long)AccountThrottle.Lockout.TotalSeconds + 1);
+        Assert.Equal(HttpStatusCode.OK, (await Login(email, Password)).StatusCode);
+
+        for (var i = 0; i < AccountThrottle.MaxRequests; i++)
+        {
+            using var client = fixture.CreateClient(NextAddress());
+            Assert.Equal(HttpStatusCode.Accepted,
+                (await client.PostAsJsonAsync("api/v1/auth/forgot-password", new EmailRequest(unknown), Json)).StatusCode);
+        }
+        using var last = fixture.CreateClient(NextAddress());
+        Assert.Equal(HttpStatusCode.TooManyRequests,
+            (await last.PostAsJsonAsync("api/v1/auth/forgot-password", new EmailRequest(unknown), Json)).StatusCode);
+    }
+
+    [Fact]
+    public async Task AccountEmailsAreQueuedWithHttpsFragmentLinks()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        var email = NewEmail();
+        await LoginNewAsync(client, Guid.NewGuid(), email);
+        var verify = await fixture.Mail.NextAsync(email);
+        Assert.Equal(AccountTokenPurpose.VerifyEmail, verify.Purpose);
+        Assert.Matches("^https://links\\.example\\.com/verify-email#token=[A-Za-z0-9_-]{43}$", verify.Body);
+        var token = verify.Body[(verify.Body.IndexOf("#token=", StringComparison.Ordinal) + 7)..];
+        Assert.Equal(HttpStatusCode.NoContent,
+            (await client.PostAsJsonAsync("api/v1/auth/verify-email", new TokenRequest(token), Json)).StatusCode);
+        Assert.True((await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"))).EmailVerified);
+
+        // The dispatcher sends in order, so once the second message arrives nothing is pending for the unknown address.
+        var unknown = NewEmail();
+        Assert.Equal(HttpStatusCode.Accepted,
+            (await client.PostAsJsonAsync("api/v1/auth/forgot-password", new EmailRequest(unknown), Json)).StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted,
+            (await client.PostAsJsonAsync("api/v1/auth/forgot-password", new EmailRequest(email), Json)).StatusCode);
+        var reset = await fixture.Mail.NextAsync(email);
+        Assert.Equal(AccountTokenPurpose.ResetPassword, reset.Purpose);
+        Assert.StartsWith("https://links.example.com/reset-password#token=", reset.Body);
+        Assert.True(fixture.Mail.IsEmpty(unknown));
+    }
+
+    [Fact]
+    public async Task QuotasRejectCreatesThroughRestAndSync()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        var device = Guid.NewGuid();
+        await LoginNewAsync(client, device);
+        var profile = await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"));
+        var now = fixture.Clock.GetUtcNow();
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            db.Categories.AddRange(Enumerable.Range(0, UserQuotas.Categories).Select(i => new Category
+            {
+                Id = Guid.NewGuid(), UserId = profile.Id, Name = $"Category {i}", Version = 1, CreatedAt = now, UpdatedAt = now
+            }));
+            await db.SaveChangesAsync();
+        }
+
+        var rest = await client.PostAsJsonAsync("api/v1/categories", new CreateResource<CategoryInput>(null, new("One more")), Json);
+        Assert.Equal(HttpStatusCode.BadRequest, rest.StatusCode);
+        Assert.Contains("quota_exceeded", await rest.Content.ReadAsStringAsync());
+        var sync = Assert.Single(await PushAsync(client, new SyncMutation(Guid.NewGuid(), "Category", Guid.NewGuid(),
+            MutationOperation.Create, 0, JsonSerializer.SerializeToElement(new CategoryInput("One more"), Json), null, device)));
+        Assert.Equal("quota_exceeded", sync.ErrorCode);
+        // Projects have their own budget.
+        await PostAsync<ProjectView>(client, "projects", new CreateResource<ProjectInput>(null, new("Project")));
+    }
+
+    [Fact]
+    public async Task SecurityHeadersAppLinksAndReceiptRetention()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        var live = await client.GetAsync("/health/live");
+        Assert.Equal("nosniff", Assert.Single(live.Headers.GetValues("X-Content-Type-Options")));
+        Assert.Equal("DENY", Assert.Single(live.Headers.GetValues("X-Frame-Options")));
+        Assert.Equal("no-referrer", Assert.Single(live.Headers.GetValues("Referrer-Policy")));
+        var login = await client.PostAsJsonAsync("api/v1/auth/login", new LoginRequest(NewEmail(), Password, Guid.NewGuid(), "Phone"), Json);
+        Assert.Equal(HttpStatusCode.Unauthorized, login.StatusCode);
+        Assert.True(login.Headers.CacheControl?.NoStore);
+        Assert.Equal("nosniff", Assert.Single(login.Headers.GetValues("X-Content-Type-Options")));
+
+        var apple = await client.GetAsync("/.well-known/apple-app-site-association");
+        Assert.Equal(HttpStatusCode.OK, apple.StatusCode);
+        Assert.Equal("application/json", apple.Content.Headers.ContentType?.MediaType);
+        using (var document = JsonDocument.Parse(await apple.Content.ReadAsStringAsync()))
+        {
+            var details = document.RootElement.GetProperty("applinks").GetProperty("details")[0];
+            Assert.Equal("ABCDE12345.com.example.lifetracker", details.GetProperty("appIDs")[0].GetString());
+            Assert.Equal(["/verify-email", "/reset-password"],
+                details.GetProperty("components").EnumerateArray().Select(x => x.GetProperty("/").GetString()));
+        }
+        var android = await client.GetAsync("/.well-known/assetlinks.json");
+        Assert.Equal(HttpStatusCode.OK, android.StatusCode);
+        using (var document = JsonDocument.Parse(await android.Content.ReadAsStringAsync()))
+        {
+            var target = document.RootElement[0].GetProperty("target");
+            Assert.Equal("com.example.lifetracker", target.GetProperty("package_name").GetString());
+            Assert.Equal("AA:BB:CC", target.GetProperty("sha256_cert_fingerprints")[0].GetString());
+        }
+
+        await LoginNewAsync(client, Guid.NewGuid());
+        var profile = await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"));
+        var now = fixture.Clock.GetUtcNow();
+        MutationReceipt Receipt(DateTimeOffset createdAt) => new()
+        {
+            UserId = profile.Id, DeviceId = Guid.NewGuid(), MutationId = Guid.NewGuid(), Fingerprint = "test", Result = "{}",
+            CreatedAt = createdAt
+        };
+        var old = Receipt(now - ReceiptCleanup.Retention - TimeSpan.FromDays(1));
+        var recent = Receipt(now - TimeSpan.FromDays(1));
+        await using var scope = fixture.App.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        db.MutationReceipts.AddRange(old, recent);
+        await db.SaveChangesAsync();
+        Assert.True(await fixture.App.Services.GetRequiredService<ReceiptCleanup>().PruneAsync(CancellationToken.None) >= 1);
+        Assert.False(await db.MutationReceipts.AnyAsync(x => x.MutationId == old.MutationId));
+        Assert.True(await db.MutationReceipts.AnyAsync(x => x.MutationId == recent.MutationId));
+    }
+
+    private static int addresses;
+
+    private static IPAddress NextAddress()
+    {
+        var next = Interlocked.Increment(ref addresses);
+        return new IPAddress([10, 20, (byte)(next >> 8), (byte)next]);
     }
 
     private static Task<MutationResult[]> PushAsync(HttpClient client, params SyncMutation[] mutations) =>

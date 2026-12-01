@@ -46,6 +46,8 @@ public sealed class TimerService(AppDbContext db, WorkService work, TimeProvider
             throw ApiException.Conflict("timer_conflict", "A timer is already active or this identifier has been used.");
 
         var activity = await work.ValidateActivityAsync(user, input, null, null, null, ct);
+        // Stopping the timer creates a time entry.
+        await work.EnsureQuotaAsync<TimeEntry>(user, 0, ct);
         var now = WorkService.PostgresInstant(clock.GetUtcNow());
         var timer = new TimerSession
         {
@@ -134,7 +136,7 @@ public sealed class TimerService(AppDbContext db, WorkService work, TimeProvider
         db.MutationReceipts.Add(new MutationReceipt
         {
             UserId = user, DeviceId = device, MutationId = mutationId, Fingerprint = fingerprint,
-            Result = JsonSerializer.Serialize(result, ApiJson.Options)
+            Result = JsonSerializer.Serialize(result, ApiJson.Options), CreatedAt = clock.GetUtcNow()
         });
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);

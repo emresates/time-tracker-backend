@@ -1,4 +1,3 @@
-using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using LifeTracker.Api.Authentication;
 using LifeTracker.Api.Common;
@@ -6,12 +5,13 @@ using LifeTracker.Api.Data;
 using LifeTracker.Api.DTOs;
 using LifeTracker.Api.Models;
 using LifeTracker.Api.Services;
+using LifeTracker.Api.Validators;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 
 namespace LifeTracker.Api.Synchronization;
 
-public sealed class SyncService(AppDbContext db, WorkService work, TimeProvider clock)
+public sealed class SyncService(AppDbContext db, WorkService work, TimeProvider clock, ILogger<SyncService> logger)
 {
     public async Task<IReadOnlyList<MutationResult>> PushAsync(Guid user, Guid device,
         IEnumerable<SyncMutation> mutations, CancellationToken ct)
@@ -23,14 +23,26 @@ public sealed class SyncService(AppDbContext db, WorkService work, TimeProvider 
             {
                 results.Add(await ApplyAsync(user, device, mutation, ct));
             }
-            catch (ApiException ex) when (ex.Status is 400 or 404 or 409)
+            catch (ApiException ex)
             {
                 results.Add(new(mutation.MutationId, false, null, ex.Code, ex.Message));
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                results.Add(new(mutation.MutationId, false, null, "version_conflict", "Resource changed. Pull the latest version and retry."));
             }
             catch (DbUpdateException ex) when (ex.InnerException is PostgresException
                 { SqlState: PostgresErrorCodes.UniqueViolation })
             {
                 results.Add(new(mutation.MutationId, false, null, "duplicate_resource", "A conflicting resource already exists."));
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // ApplyAsync commits only after every write succeeded, so disposing its transaction rolled this mutation
+                // back. One faulty mutation must not discard the results of the ones already applied in this batch.
+                logger.LogError(ex, "Sync mutation {MutationId} for entity type {EntityType} failed.",
+                    mutation.MutationId, mutation.EntityType);
+                results.Add(new(mutation.MutationId, false, null, "internal_error", "An unexpected error occurred."));
             }
             finally
             {
@@ -105,7 +117,7 @@ public sealed class SyncService(AppDbContext db, WorkService work, TimeProvider 
         db.MutationReceipts.Add(new MutationReceipt
         {
             UserId = user, DeviceId = device, MutationId = mutation.MutationId, Fingerprint = fingerprint,
-            Result = JsonSerializer.Serialize(result, ApiJson.Options)
+            Result = JsonSerializer.Serialize(result, ApiJson.Options), CreatedAt = clock.GetUtcNow()
         });
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
@@ -123,19 +135,8 @@ public sealed class SyncService(AppDbContext db, WorkService work, TimeProvider 
         {
             throw ApiException.Invalid("The payload does not match the entity schema.");
         }
-        if (input is null)
-            throw ApiException.Invalid("A payload is required.");
-
-        Validate(input);
-        if (input is TimeEntryInput entry)
-            Validate(entry.Activity);
+        // Same data-annotation rules MVC applies to the REST bodies, including nested DTOs such as Activity and Blocks.
+        RecordValidator.ThrowIfInvalid(input);
         return input;
-    }
-
-    private static void Validate(object input)
-    {
-        var errors = new List<ValidationResult>();
-        if (!Validator.TryValidateObject(input, new ValidationContext(input), errors, validateAllProperties: true))
-            throw ApiException.Invalid(string.Join(" ", errors.Select(x => x.ErrorMessage)));
     }
 }

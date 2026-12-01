@@ -102,6 +102,7 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
 
     public async Task<CategoryView> ApplyCategoryAsync(Guid user, Guid id, long version, CategoryInput input, CancellationToken ct)
     {
+        await EnsureQuotaAsync<Category>(user, version, ct);
         var row = await LoadAsync(user, id, version, () => new Category { Name = "" }, ct);
         await ValidateTreeAsync(Read<Category>(user).Where(x => !x.IsArchived || x.Id == row.ParentCategoryId),
             id, input.ParentCategoryId, x => x.ParentCategoryId, ct);
@@ -119,6 +120,7 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
     public async Task<ProjectView> ApplyProjectAsync(Guid user, Guid id, long version, ProjectInput input, CancellationToken ct)
     {
         ValidateDates(input.StartDate, input.DueDate);
+        await EnsureQuotaAsync<Project>(user, version, ct);
         var row = await LoadAsync(user, id, version, () => new Project { Name = "" }, ct);
         await ValidateCategoryAsync(user, input.CategoryId, row.CategoryId, ct);
         row.Name = input.Name.Trim();
@@ -139,6 +141,7 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
     public async Task<TaskView> ApplyTaskAsync(Guid user, Guid id, long version, TaskInput input, CancellationToken ct)
     {
         ValidateDates(input.StartDate, input.DueDate);
+        await EnsureQuotaAsync<ProjectTask>(user, version, ct);
         var row = await LoadAsync(user, id, version, () => new ProjectTask { Title = "", ProjectId = input.ProjectId }, ct);
         if (row.ProjectId != input.ProjectId)
             throw ApiException.Invalid("A task cannot change projects.");
@@ -170,6 +173,7 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
         var end = PostgresInstant(input.EndedAt);
         if (start < DateTimeOffset.UnixEpoch || end < start || end > now)
             throw ApiException.Invalid("Provide a valid interval between 1970 and the current server time.");
+        await EnsureQuotaAsync<TimeEntry>(user, version, ct);
 
         var row = await LoadAsync(user, id, version, () => new TimeEntry { Source = TimeEntrySource.Manual }, ct);
         if (row.Source != TimeEntrySource.Timer && (end == start || end - start > TimeSpan.FromDays(31)))
@@ -283,6 +287,16 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
         string[] tags = input.Tags ?? [];
 
         return input with { ProjectId = project, Tags = tags.Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() };
+    }
+
+    /// <summary>Rejects creating a record (version zero) once the account holds its quota of live records of that type.</summary>
+    public async Task EnsureQuotaAsync<T>(Guid user, long version, CancellationToken ct) where T : class, IUserRecord
+    {
+        if (version != 0)
+            return;
+        var (limit, label) = UserQuotas.For<T>();
+        if (await Read<T>(user).CountAsync(ct) >= limit)
+            throw ApiException.QuotaExceeded($"An account can keep up to {limit} {label}.");
     }
 
     public static DateTimeOffset PostgresInstant(DateTimeOffset value)

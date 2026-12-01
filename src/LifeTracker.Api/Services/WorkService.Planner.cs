@@ -59,6 +59,7 @@ public sealed partial class WorkService
         ValidatePlannerDate(input.Date, "Date");
         ValidateBlock(input.StartMinute, input.DurationMinutes);
         ValidateNotes(input.Notes, input.Color);
+        await EnsureQuotaAsync<PlannerItem>(user, version, ct);
         var row = await LoadAsync(user, id, version, () => new PlannerItem { Title = "" }, ct);
         await ValidatePlannerLinksAsync(user, input.ProjectId, input.CategoryId, row.ProjectId, row.CategoryId, ct);
         row.Title = title;
@@ -94,6 +95,7 @@ public sealed partial class WorkService
             throw ApiException.Invalid("Rule.ByWeekday values must be 0 (Sunday) to 6 (Saturday).");
         if (rule.Frequency != RecurrenceFrequency.Weekly && weekdays.Length > 0)
             throw ApiException.Invalid("Rule.ByWeekday applies to weekly rules only.");
+        await EnsureQuotaAsync<PlannerSeries>(user, version, ct);
 
         var row = await LoadAsync(user, id, version, () => new PlannerSeries { Title = "" }, ct);
         await ValidatePlannerLinksAsync(user, input.ProjectId, input.CategoryId, row.ProjectId, row.CategoryId, ct);
@@ -128,6 +130,7 @@ public sealed partial class WorkService
         if (input.DurationMinutes is { } length && (length is < 5 or > 1440))
             throw ApiException.Invalid("DurationMinutes must be between 5 and 1440.");
         var title = input.Title is null ? null : PlannerTitle(input.Title);
+        await EnsureQuotaAsync<PlannerOccurrence>(user, version, ct);
 
         PlannerOccurrence row;
         var tombstone = version == 0 && id != Guid.Empty

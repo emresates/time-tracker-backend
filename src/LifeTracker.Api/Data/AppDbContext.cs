@@ -34,6 +34,11 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             e.HasIndex(x => x.NormalizedEmail).IsUnique();
             e.Property(x => x.NormalizedEmail).HasMaxLength(254);
             e.Property(x => x.Email).HasMaxLength(254);
+            e.Property(x => x.Username).HasMaxLength(40);
+            e.Property(x => x.DisplayName).HasMaxLength(100);
+            e.Property(x => x.AvatarUrl).HasMaxLength(2048);
+            e.Property(x => x.TimeZone).HasMaxLength(100);
+            e.Property(x => x.Language).HasMaxLength(35);
         });
         model.Entity<UserSettings>(e =>
         {
@@ -42,6 +47,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         });
         model.Entity<Session>(e =>
         {
+            e.Property(x => x.DeviceName).HasMaxLength(100);
             e.HasOne<User>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
             e.HasIndex(x => new { x.UserId, x.DeviceId }).IsUnique().HasFilter("\"RevokedAt\" IS NULL");
         });
@@ -60,15 +66,19 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         });
 
         var categories = Owned<Category>(model);
+        Describable(categories);
         categories.HasOne<Category>().WithMany()
             .HasForeignKey(x => new { x.UserId, x.ParentCategoryId })
             .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
 
         var projects = Owned<Project>(model);
+        Describable(projects);
         projects.HasOne<Category>().WithMany().HasForeignKey(x => new { x.UserId, x.CategoryId })
             .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
 
         var tasks = Owned<ProjectTask>(model);
+        tasks.Property(x => x.Title).HasMaxLength(200);
+        tasks.Property(x => x.Description).HasMaxLength(4000);
         tasks.HasAlternateKey(x => new { x.UserId, x.ProjectId, x.Id });
         tasks.HasOne<Project>().WithMany().HasForeignKey(x => new { x.UserId, x.ProjectId })
             .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
@@ -76,6 +86,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             .HasPrincipalKey(x => new { x.UserId, x.ProjectId, x.Id }).OnDelete(DeleteBehavior.NoAction);
 
         var entries = Owned<TimeEntry>(model);
+        entries.Property(x => x.Description).HasMaxLength(4000);
         entries.HasIndex(x => new { x.UserId, x.StartedAt });
         entries.ToTable(t => t.HasCheckConstraint("CK_TimeEntries_Duration",
             "\"EndedAt\" >= \"StartedAt\" AND \"DurationSeconds\" >= 0 AND \"DurationSeconds\" <= extract(epoch from (\"EndedAt\" - \"StartedAt\"))"));
@@ -87,6 +98,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             .HasPrincipalKey(x => new { x.UserId, x.ProjectId, x.Id }).OnDelete(DeleteBehavior.NoAction);
 
         var timers = Owned<TimerSession>(model);
+        timers.Property(x => x.Description).HasMaxLength(4000);
         timers.HasIndex(x => x.UserId).IsUnique().HasFilter("\"Status\" IN (0, 1)");
         timers.HasOne<Category>().WithMany().HasForeignKey(x => new { x.UserId, x.CategoryId })
             .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
@@ -104,6 +116,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         var plannerItems = Owned<PlannerItem>(model);
         plannerItems.HasIndex(x => new { x.UserId, x.Date });
         plannerItems.Property(x => x.Title).HasMaxLength(120);
+        plannerItems.Property(x => x.Notes).HasMaxLength(2000);
         plannerItems.Property(x => x.Color).HasMaxLength(20);
         plannerItems.ToTable(t => t.HasCheckConstraint("CK_PlannerItems_Block",
             "\"StartMinute\" BETWEEN 0 AND 1439 AND \"DurationMinutes\" BETWEEN 5 AND 1440"));
@@ -115,6 +128,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         var plannerSeries = Owned<PlannerSeries>(model);
         plannerSeries.HasIndex(x => new { x.UserId, x.StartDate });
         plannerSeries.Property(x => x.Title).HasMaxLength(120);
+        plannerSeries.Property(x => x.Notes).HasMaxLength(2000);
         plannerSeries.Property(x => x.Color).HasMaxLength(20);
         plannerSeries.ToTable(t =>
         {
@@ -145,12 +159,15 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             e.HasKey(x => x.Cursor);
             e.Property(x => x.Cursor).UseIdentityAlwaysColumn();
             e.HasIndex(x => new { x.UserId, x.Cursor });
+            e.Property(x => x.EntityType).HasMaxLength(60);
             e.Property(x => x.Payload).HasColumnType("jsonb");
             e.HasOne<User>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
         });
         model.Entity<MutationReceipt>(e =>
         {
             e.HasKey(x => new { x.UserId, x.MutationId });
+            e.Property(x => x.Fingerprint).HasMaxLength(64);
+            e.HasIndex(x => x.CreatedAt);
             e.Property(x => x.Result).HasColumnType("jsonb");
             e.HasOne<User>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
         });
@@ -165,6 +182,15 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         entity.Property(x => x.Version).IsConcurrencyToken();
         entity.HasOne<User>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
         return entity;
+    }
+
+    // Length backstops for the request limits in CategoryInput and ProjectInput.
+    private static void Describable<T>(EntityTypeBuilder<T> entity) where T : class
+    {
+        entity.Property<string>("Name").HasMaxLength(120);
+        entity.Property<string?>("Description").HasMaxLength(4000);
+        entity.Property<string?>("Color").HasMaxLength(20);
+        entity.Property<string?>("Icon").HasMaxLength(80);
     }
 
     // Every mutation for a given user holds the same transaction lock until commit.

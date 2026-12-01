@@ -9,7 +9,10 @@ namespace LifeTracker.Api.Authentication;
 
 public sealed record JwtSettings(string Issuer, string Audience, byte[] Key, int AccessMinutes, int RefreshDays)
 {
-    public static JwtSettings Read(IConfiguration config)
+    private static readonly string[] Placeholders =
+        ["changeme", "change-me", "change_me", "replace", "placeholder", "example", "secret", "password", "default", "your"];
+
+    public static JwtSettings Read(IConfiguration config, bool production)
     {
         var issuer = config["Jwt:Issuer"];
         var audience = config["Jwt:Audience"];
@@ -20,9 +23,19 @@ public sealed record JwtSettings(string Issuer, string Audience, byte[] Key, int
             string.IsNullOrWhiteSpace(key) || Encoding.UTF8.GetByteCount(key) < 32 ||
             access is < 1 or > 60 || refresh is < 1 or > 90)
             throw new InvalidOperationException("Configure Jwt issuer, audience, a random signing key of at least 32 bytes, and valid token lifetimes.");
+        if (production && IsWeak(key))
+            throw new InvalidOperationException("Jwt:SigningKey looks like a placeholder or has low entropy. Generate one with `openssl rand -hex 32`.");
 
         return new(issuer, audience, Encoding.UTF8.GetBytes(key), access, refresh);
     }
+
+    // Fewer than 10 distinct characters means a repeated or hand-typed pattern. Random keys from `openssl rand -hex 32`
+    // practically always have 15-16 (about 2.6% of them miss one hex digit, so 16 would reject valid keys).
+    private const int MinDistinctKeyCharacters = 10;
+
+    private static bool IsWeak(string key) =>
+        key.Distinct().Count() < MinDistinctKeyCharacters ||
+        Placeholders.Any(x => key.Contains(x, StringComparison.OrdinalIgnoreCase));
 }
 
 public sealed class TokenIssuer(JwtSettings settings)

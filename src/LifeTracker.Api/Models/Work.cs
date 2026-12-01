@@ -139,4 +139,5 @@ public sealed class MutationReceipt
     public Guid DeviceId { get; set; }
     public required string Fingerprint { get; set; }
     public required string Result { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
 }

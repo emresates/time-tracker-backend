@@ -68,7 +68,7 @@ public sealed record PlannerOccurrenceView(Guid Id, PlannerOccurrenceInput Data,
 
 public sealed class PlannerQuery
 {
-    [Range(1, 1_000_000)] public int PageNumber { get; init; } = 1;
+    [Range(1, 10_000)] public int PageNumber { get; init; } = 1;
     [Range(1, 250)] public int PageSize { get; init; } = 100;
     /// <summary>First day of the window (inclusive).</summary>
     public DateOnly? From { get; init; }

@@ -26,13 +26,19 @@ var connection = config.GetConnectionString("DefaultConnection");
 if (string.IsNullOrWhiteSpace(connection))
     throw new InvalidOperationException("Configure ConnectionStrings__DefaultConnection.");
 
-var jwt = JwtSettings.Read(config);
+var jwt = JwtSettings.Read(config, builder.Environment.IsProduction());
 EmailSettings.Read(config, builder.Environment.IsDevelopment());
 builder.WebHost.ConfigureKestrel(server => server.Limits.MaxRequestBodySize = 1_048_576);
 builder.Services.AddSingleton(jwt);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<TokenIssuer>();
 builder.Services.AddSingleton<AccountEmail>();
+builder.Services.AddSingleton<AccountThrottle>();
+builder.Services.AddSingleton<EmailQueue>();
+builder.Services.AddSingleton<IEmailTransport, SmtpEmailTransport>();
+builder.Services.AddHostedService<EmailDispatcher>();
+builder.Services.AddSingleton<ReceiptCleanup>();
+builder.Services.AddHostedService(services => services.GetRequiredService<ReceiptCleanup>());
 builder.Services.AddScoped<IPasswordHasher<User>, PasswordHasher<User>>();
 builder.Services.AddScoped<AccountsService>();
 builder.Services.AddScoped<WorkService>();
@@ -75,6 +81,8 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
     options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
     foreach (var proxy in config.GetSection("ReverseProxy:KnownProxies").Get<string[]>() ?? [])
         options.KnownProxies.Add(IPAddress.Parse(proxy));
+    foreach (var network in ClientAddress.Networks(config.GetSection("ReverseProxy:KnownNetworks")))
+        options.KnownIPNetworks.Add(network);
 });
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
 {
@@ -115,14 +123,20 @@ builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.AddPolicy("auth", context => RateLimitPartition.GetSlidingWindowLimiter(
-        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        ClientAddress.Partition(context.Connection.RemoteIpAddress),
         _ => new SlidingWindowRateLimiterOptions
         {
             PermitLimit = 30, Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 6
         }));
     options.AddPolicy("sync", context => RateLimitPartition.GetFixedWindowLimiter(
-        context.User.FindFirst("sub")?.Value ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        context.User.FindFirst("sub")?.Value ?? ClientAddress.Partition(context.Connection.RemoteIpAddress),
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 60, Window = TimeSpan.FromMinutes(1) }));
+    // Every authenticated request also counts against a per-user budget; anonymous endpoints use the auth policy.
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
+        context.User.FindFirst("sub")?.Value is { } user
+            ? RateLimitPartition.GetFixedWindowLimiter("user:" + user,
+                _ => new FixedWindowRateLimiterOptions { PermitLimit = 300, Window = TimeSpan.FromMinutes(1) })
+            : RateLimitPartition.GetNoLimiter("anonymous"));
 });
 
 var app = builder.Build();
@@ -134,6 +148,8 @@ if (args.Contains("--migrate", StringComparer.Ordinal))
 }
 
 app.UseForwardedHeaders();
+app.UseSecurityHeaders();
+app.UseHealthRestriction(config);
 app.UseExceptionHandler();
 app.UseStatusCodePages();
 if (app.Environment.IsDevelopment())
@@ -151,6 +167,7 @@ app.UseAuthentication();
 app.UseRateLimiter();
 app.UseAuthorization();
 app.MapControllers();
+app.MapAppLinks(config);
 app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
 app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
 await app.RunAsync();

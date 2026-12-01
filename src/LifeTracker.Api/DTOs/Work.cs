@@ -77,7 +77,7 @@ public sealed record TimerView(Guid Id, ActivityInput Activity, TimerStatus Stat
 
 public sealed class ListQuery
 {
-    [Range(1, 1_000_000)] public int PageNumber { get; init; } = 1;
+    [Range(1, 10_000)] public int PageNumber { get; init; } = 1;
     [Range(1, 100)] public int PageSize { get; init; } = 25;
     [MaxLength(120)] public string? Search { get; init; }
     public bool Descending { get; init; }

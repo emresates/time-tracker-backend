@@ -28,6 +28,8 @@ public sealed class ApiException(int status, string code, string message) : Exce
     public static ApiException Missing() => new(404, "not_found", "Resource not found.");
     public static ApiException Unauthorized() => new(401, "invalid_credentials", "Authentication failed.");
     public static ApiException Conflict(string code, string message) => new(409, code, message);
+    public static ApiException QuotaExceeded(string message) => new(400, "quota_exceeded", message);
+    public static ApiException RateLimited() => new(429, "rate_limited", "Too many attempts. Try again later.");
 }
 
 public sealed class ApiExceptionHandler : IExceptionHandler

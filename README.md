@@ -6,11 +6,11 @@ LifeTracker mobil uygulamasının zaman takibi, proje yönetimi ve cihazlar aras
 
 `src/LifeTracker.Api`, ASP.NET Core 10 üzerinde çalışan tek üretim projesidir. Controller'lar HTTP sözleşmesini, servisler iş kurallarını, EF Core/Npgsql ise PostgreSQL erişimini yönetir. İstek ve yanıtlar DTO kullanır. İş kuralları deterministiktir. Test projeleri xUnit, ASP.NET Core TestServer ve PostgreSQL Testcontainers kullanır.
 
-İlk migration `Users`, `UserSettings`, `Sessions`, `RefreshTokens`, `AccountTokens`, `Categories`, `Projects`, `Tasks`, `TimeEntries`, `Timers`, `TimerSegments`, `SyncChanges` ve `MutationReceipts` tablolarını oluşturur. `PlannerSync` migration'ı `PlannerItems`, `PlannerSeries` ve `PlannerOccurrences` tablolarını, `DayTemplates` migration'ı `DayTemplates` tablosunu ekler. Kayıt ilişkileri kullanıcı kimliğini içerir. Hesap silme işleminde bu tablolardaki kullanıcı verileri birlikte silinir. Genel başlangıç verisi eklenmez.
+İlk migration `Users`, `UserSettings`, `Sessions`, `RefreshTokens`, `AccountTokens`, `Categories`, `Projects`, `Tasks`, `TimeEntries`, `Timers`, `TimerSegments`, `SyncChanges` ve `MutationReceipts` tablolarını oluşturur. `PlannerSync` migration'ı `PlannerItems`, `PlannerSeries` ve `PlannerOccurrences` tablolarını, `DayTemplates` migration'ı `DayTemplates` tablosunu ekler. `SecurityHardening` migration'ı metin kolonlarına istek sınırlarıyla aynı uzunluk sınırlarını koyar (önceden sync ile yazılmış daha uzun değerleri kırpar) ve `MutationReceipts` tablosuna saklama süresi için `CreatedAt` ekler. Kayıt ilişkileri kullanıcı kimliğini içerir. Hesap silme işleminde bu tablolardaki kullanıcı verileri birlikte silinir. Genel başlangıç verisi eklenmez.
 
 ## Yerel geliştirme
 
-.NET 10 SDK ve Docker Compose gerekir. `.env.example` dosyasını `.env` olarak kopyala. `POSTGRES_PASSWORD`, bağlantı dizesindeki `Password` ve `Jwt__SigningKey` değerlerini doldur. İmzalama anahtarı için `openssl rand -hex 32` kullanabilirsin.
+.NET 10 SDK ve Docker Compose gerekir. `.env.example` dosyasını `.env` olarak kopyala. `POSTGRES_PASSWORD`, bağlantı dizesindeki `Password` ve `Jwt__SigningKey` değerlerini doldur. İmzalama anahtarı için `openssl rand -hex 32` kullanabilirsin. Örnek dosya `ASPNETCORE_ENVIRONMENT=Production` ile gelir; SMTP olmadan yerel çalışmak ve Swagger'ı açmak için `.env` içinde `Development` yap.
 
 ```sh
 cp .env.example .env
@@ -39,13 +39,16 @@ Migration eklemek için `dotnet ef migrations add <Name> --project src/LifeTrack
 
 | Değişken | Kullanım |
 | --- | --- |
-| `ConnectionStrings__DefaultConnection` | PostgreSQL bağlantı dizesi |
-| `Jwt__Issuer`, `Jwt__Audience`, `Jwt__SigningKey` | Token issuer, audience ve en az 32 bayt rastgele imzalama anahtarı |
+| `ConnectionStrings__DefaultConnection` | PostgreSQL bağlantı dizesi. Uzak veya managed veritabanında `SSL Mode=Require` (mümkünse sağlayıcı sertifikasıyla `VerifyFull`) ekle. |
+| `Jwt__Issuer`, `Jwt__Audience`, `Jwt__SigningKey` | Token issuer, audience ve en az 32 bayt rastgele imzalama anahtarı. Production'da 10'dan az farklı karakter içeren veya `changeme`, `secret`, `example` gibi yer tutucu içeren anahtarlar reddedilir. |
 | `Jwt__AccessTokenExpirationMinutes`, `Jwt__RefreshTokenExpirationDays` | Varsayılan 15 dakika ve 30 gün |
 | `Email__Host`, `Email__Port`, `Email__Username`, `Email__Password`, `Email__FromAddress` | SMTP STARTTLS bağlantısı, varsayılan port 587. Development ortamında SMTP isteğe bağlı, production ortamında zorunlu. |
 | `Email__PublicBaseUrl` | Mobil uygulamanın yönettiği HTTPS doğrulama ve parola sıfırlama bağlantılarının tabanı |
 | `Cors__AllowedOrigins__0` | İzin verilen ilk tarayıcı origin'i. Ek origin'ler için son sayıyı artır. |
-| `ReverseProxy__KnownProxies__0` | TLS sonlandıran güvenilir ters vekilin IP adresi |
+| `ReverseProxy__KnownProxies__0`, `ReverseProxy__KnownNetworks__0` | TLS sonlandıran güvenilir ters vekilin IP adresi veya CIDR aralığı (ör. `172.18.0.0/16`). `X-Forwarded-For` ve `X-Forwarded-Proto` yalnızca bunlardan kabul edilir; ayarlanmazsa IP rate limit'leri vekil adresini görür. |
+| `AllowedHosts` | API'nin yanıt verdiği host adları, `;` ile ayrılır (varsayılan `*`). Health probe'larının kullandığı adı da ekle. |
+| `Health__AllowedNetworks__0` | İsteğe bağlı. Ayarlanırsa `/health/*` yalnızca bu CIDR aralıklarından erişilebilir, diğerleri 404 alır. |
+| `AppLinks__AppleAppId`, `AppLinks__AndroidPackage`, `AppLinks__AndroidSha256Fingerprints__0` | Universal Links / App Links. `AppleAppId` `TEAMID.bundle.id` biçimindedir. Ayarlanınca `/.well-known/apple-app-site-association` ve `/.well-known/assetlinks.json` hesap bağlantısı yollarını uygulamaya bağlar; ayarlanmazsa 404 döner. |
 | `ASPNETCORE_ENVIRONMENT` | Geliştirme için `Development`, dağıtımda `Production` |
 | `POSTGRES_PASSWORD` | Compose geliştirme veritabanının parolası |
 
@@ -93,9 +96,21 @@ Başarılı veri yanıtları `success`, `data`, `message` zarfını kullanır. S
 }
 ```
 
-Başarılı yanıtta `data` içinde `accessToken`, `refreshToken`, `accessTokenExpiresAt`, `refreshTokenExpiresAt` ve `sessionId` bulunur. Cihaz UUID'sini kurulum başına sabit tut. Refresh isteğinin gövdesi `{"token":"<refresh-token>"}`. Bir cihazdaki refresh çağrılarını sırala ve yeni token çiftini atomik olarak sakla. Kullanılmış refresh token yeniden sunulursa ilgili cihaz oturumu iptal edilir. Parola değişikliği ve sıfırlama tüm oturumları kapatır.
+Başarılı yanıtta `data` içinde `accessToken`, `refreshToken`, `accessTokenExpiresAt`, `refreshTokenExpiresAt` ve `sessionId` bulunur. Cihaz UUID'sini kurulum başına sabit tut. Refresh isteğinin gövdesi `{"token":"<refresh-token>"}`. Bir cihazdaki refresh çağrılarını sırala ve yeni token çiftini atomik olarak sakla. Kullanılmış refresh token yeniden sunulursa ilgili cihaz oturumu iptal edilir. İstisna: yanıtı kaybolan bir refresh isteği aynı token'la 20 saniye içinde tekrarlanırsa ve bu token oturumda en son kullanılan token ise yeni bir çift verilir, kaybolan yanıttaki refresh token geçersiz olur. Parola değişikliği ve sıfırlama tüm oturumları kapatır.
 
-E-posta bağlantıları `/verify-email#token=…` ve `/reset-password#token=…` ile biter. Uygulama veya köprü sayfası fragment içindeki token'ı alıp ilgili POST isteğini yapar. Doğrulama gövdesi `{"token":"..."}`, sıfırlama gövdesi `{"token":"...","newPassword":"..."}`. SMTP bulunmayan geliştirme ortamında e-posta gönderimi devre dışıdır.
+E-posta bağlantıları `<Email__PublicBaseUrl>/verify-email#token=…` ve `<Email__PublicBaseUrl>/reset-password#token=…` biçimindedir. Token fragment içinde olduğundan sunucuya ve erişim loglarına gitmez. Uygulama veya köprü sayfası fragment içindeki token'ı alıp ilgili POST isteğini yapar. Doğrulama gövdesi `{"token":"..."}`, sıfırlama gövdesi `{"token":"...","newPassword":"..."}`. E-postalar bellek içi bir kuyruğa yazılır ve arka planda gönderilir; istekler SMTP'yi beklemez, böylece yanıt süresi hesabın var olup olmadığını göstermez. Kuyruktaki mesajlar yeniden başlatmada kaybolabilir; kullanıcı yeni bağlantı isteyebilir. SMTP bulunmayan geliştirme ortamında e-posta gönderimi devre dışıdır.
+
+Mobil uygulama bağlantıları özel şema yerine HTTPS Universal Links / App Links ile almalıdır. `Email__PublicBaseUrl` host'u bu API ise `AppLinks__*` ayarları yeterlidir; ayrı bir web sitesiyse iki `.well-known` dosyası o sitede yayımlanmalıdır.
+
+Kötüye kullanım sınırları:
+
+- IP başına `auth` politikası dakikada 30 istek. IPv6 adresleri /64 ön ekine göre gruplanır.
+- E-posta adresi başına (IP'den bağımsız): register, request-verification ve forgot-password için ayrı ayrı 15 dakikada 10 istek. 15 dakika içinde 10 başarısız giriş adresi 15 dakika kilitler, başarılı giriş sayacı sıfırlar. Sınır hesabın var olup olmadığına bakmadan uygulanır ve her durumda aynı 429 `rate_limited` yanıtı döner. Sayaçlar bellek içinde ve instance başınadır.
+- Kimliği doğrulanmış her kullanıcı için tüm uçlarda dakikada 300 istek; sync uçlarında ayrıca dakikada 60 istek.
+- Hesap başına canlı kayıt sınırları: 500 kategori, 2.000 proje, 20.000 görev, 200.000 süre kaydı, 50.000 planlayıcı bloğu, 5.000 seri, 100.000 occurrence değişikliği, 50 gün şablonu. Sınırdaki oluşturma REST'te 400, sync'te mutation sonucu olarak `quota_exceeded` döner.
+- Liste uçlarında `pageNumber` en fazla 10.000'dir.
+
+Tüm yanıtlar `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` ve `Referrer-Policy: no-referrer` taşır; `/auth` ve `/users` yanıtları ayrıca `Cache-Control: no-store` ile döner.
 
 ### Kaynak düzenleme
 
@@ -149,7 +164,7 @@ Yeniden denemede aynı mutation UUID'si ve aynı gövde gönderilmelidir. Postgr
 }
 ```
 
-Push türleri `Category`, `Project`, `ProjectTask` ve `TimeEntry`. `TimerSession` pull üzerinden güncellenir. Batches en fazla 50 mutation içerir ve sırasıyla uygulanır. `data` dizisinde her değişiklik için `mutationId`, `applied`, `data`, `errorCode` ve `detail` bulunur. Kısmi başarı mümkündür. Başarılı mutation aynı kimlik ve gövdeyle güvenli biçimde tekrarlanabilir. Çakışma çözümünde son sürümü çekip kullanıcının değişikliğini yeni mutation kimliğiyle gönder. Create sürümü sıfırdır ve Delete payload almaz. Cihaz saati conflict sırası veya sunucu cursor'u belirlemez.
+Push türleri `Category`, `Project`, `ProjectTask` ve `TimeEntry`. `TimerSession` pull üzerinden güncellenir. Batches en fazla 50 mutation içerir ve sırasıyla uygulanır. `data` dizisinde her değişiklik için `mutationId`, `applied`, `data`, `errorCode` ve `detail` bulunur. Kısmi başarı mümkündür. Başarılı mutation aynı kimlik ve gövdeyle güvenli biçimde tekrarlanabilir. Çakışma çözümünde son sürümü çekip kullanıcının değişikliğini yeni mutation kimliğiyle gönder. Create sürümü sıfırdır ve Delete payload almaz. Cihaz saati conflict sırası veya sunucu cursor'u belirlemez. Payload'lar REST gövdeleriyle aynı alan kurallarıyla (zorunlu alanlar, uzunluk ve aralık sınırları, iç içe `activity` ve `blocks`) doğrulanır; geçersiz mutation `validation_error`, beklenmeyen bir sunucu hatası ise `internal_error` sonucu alır ve geri alınır, batch'in kalanı uygulanmaya devam eder. Mutation makbuzları 30 gün saklanır; daha eski bir mutation'ın tekrarı kayıtlı sonucu değil çakışma hatası alır. Değişiklik günlüğü (`SyncChanges`) bootstrap için tek tam kaynak olduğundan temizlenmez.
 
 ## Dağıtım
 
