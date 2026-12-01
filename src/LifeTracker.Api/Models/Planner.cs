@@ -70,3 +70,31 @@ public sealed class PlannerOccurrence : IUserRecord
     public DateTimeOffset UpdatedAt { get; set; }
     public DateTimeOffset? DeletedAt { get; set; }
 }
+
+/// <summary>
+/// A named day plan ("day template") the user can apply to any date. Applying creates ordinary
+/// <see cref="PlannerItem"/> rows on the client, so a template has no date and no completion state.
+/// </summary>
+public sealed class DayTemplate : IUserRecord
+{
+    public Guid Id { get; set; }
+    public Guid UserId { get; set; }
+    public required string Name { get; set; }
+    /// <summary>Stored as one jsonb column; blocks are always read and written with their template.</summary>
+    public List<DayTemplateBlock> Blocks { get; set; } = [];
+    public long Version { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+    public DateTimeOffset? DeletedAt { get; set; }
+}
+
+public sealed class DayTemplateBlock
+{
+    public required string Title { get; set; }
+    public string? Notes { get; set; }
+    public int StartMinute { get; set; }
+    public int DurationMinutes { get; set; }
+    public string? Color { get; set; }
+    public Guid? ProjectId { get; set; }
+    public Guid? CategoryId { get; set; }
+}

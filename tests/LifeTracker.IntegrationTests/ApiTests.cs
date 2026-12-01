@@ -7,6 +7,7 @@ using LifeTracker.Api.Common;
 using LifeTracker.Api.Data;
 using LifeTracker.Api.DTOs;
 using LifeTracker.Api.Models;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
@@ -33,7 +34,19 @@ public sealed class ApiFixture : IAsyncLifetime
         SetEnvironment("Jwt__Audience", "integration-tests");
         SetEnvironment("Jwt__SigningKey", TokenIssuer.NewSecret());
         App = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder.UseEnvironment("Development")
-            .ConfigureServices(services => services.Replace(ServiceDescriptor.Singleton<TimeProvider>(Clock))));
+            .ConfigureServices(services =>
+            {
+                services.Replace(ServiceDescriptor.Singleton<TimeProvider>(Clock));
+                // Tokens are issued on the test clock, so their lifetime must be checked on it too; otherwise every
+                // login after a test advances the clock gets a token that is "not valid yet" by the real clock.
+                services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, options =>
+                    options.TokenValidationParameters.LifetimeValidator = (notBefore, expires, _, parameters) =>
+                    {
+                        var now = Clock.GetUtcNow().UtcDateTime;
+                        return (notBefore is null || notBefore <= now + parameters.ClockSkew)
+                            && (expires is null || expires >= now - parameters.ClockSkew);
+                    });
+            }));
         await using var scope = App.Services.CreateAsyncScope();
         await scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.MigrateAsync();
     }
@@ -303,6 +316,58 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
         Assert.Contains(feed.Items, x => x.EntityId == seriesId && x.Deleted);
         var orphan = await PushAsync(owner, Mutation("PlannerOccurrence", Guid.NewGuid(), MutationOperation.Create, 0, done with { Date = monday.AddDays(4) }));
         Assert.Equal("not_found", Assert.Single(orphan).ErrorCode);
+    }
+
+    [Fact]
+    public async Task DayTemplatesSyncValidateAndStayPrivate()
+    {
+        using var owner = fixture.App.CreateClient();
+        using var other = fixture.App.CreateClient();
+        var device = Guid.NewGuid();
+        await LoginNewAsync(owner, device);
+        await LoginNewAsync(other, Guid.NewGuid());
+        var start = await ReadAsync<SyncStatus>(await owner.GetAsync("api/v1/sync/status"));
+        SyncMutation Mutation(Guid id, MutationOperation operation, long version, object? payload) =>
+            new(Guid.NewGuid(), "DayTemplate", id, operation, version,
+                payload is null ? null : JsonSerializer.SerializeToElement(payload, Json), null, device);
+
+        var id = Guid.NewGuid();
+        var template = new DayTemplateInput("  İş günü ", [
+            new("Kitap", 22 * 60, 30, Notes: "  "),
+            new("Spor", 7 * 60, 60, Color: "green"),
+        ]);
+        var created = Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Create, 0, template)));
+        Assert.True(created.Applied, created.Detail);
+        var view = created.Data!.Value.Deserialize<DayTemplateView>(Json)!;
+        Assert.Equal("İş günü", view.Data.Name);
+        Assert.Equal(["Spor", "Kitap"], view.Data.Blocks.Select(x => x.Title));
+        Assert.Null(view.Data.Blocks[1].Notes);
+
+        var invalid = await PushAsync(owner,
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, template with { Name = " " }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, template with { Blocks = [] }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, template with { Blocks = [new("Late", 1440, 30)] }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, template with { Blocks = [.. Enumerable.Repeat(new DayTemplateBlockInput("x", 0, 5), 51)] }));
+        Assert.All(invalid, x => Assert.Equal("validation_error", x.ErrorCode));
+        var missingProject = await PushAsync(owner, Mutation(Guid.NewGuid(), MutationOperation.Create, 0,
+            template with { Blocks = [new("Proje", 600, 60, ProjectId: Guid.NewGuid())] }));
+        Assert.Equal("not_found", Assert.Single(missingProject).ErrorCode);
+
+        // REST reads what sync wrote; updates are versioned; other accounts cannot see it.
+        var list = await ReadAsync<Page<DayTemplateView>>(await owner.GetAsync("api/v1/planner/templates"));
+        Assert.Equal(id, Assert.Single(list.Items).Id);
+        Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"api/v1/planner/templates/{id}")).StatusCode);
+        var renamed = await owner.PutAsJsonAsync($"api/v1/planner/templates/{id}",
+            new UpdateResource<DayTemplateInput>(1, template with { Name = "Hafta içi" }), Json);
+        Assert.Equal(HttpStatusCode.OK, renamed.StatusCode);
+        var stale = await PushAsync(owner, Mutation(id, MutationOperation.Update, 1, template));
+        Assert.Equal("version_conflict", Assert.Single(stale).ErrorCode);
+
+        Assert.True(Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Delete, 2, null))).Applied);
+        var feed = await ReadAsync<SyncPage>(await owner.GetAsync($"api/v1/sync/pull?after={start.LatestCursor}&pageSize=250"));
+        Assert.Equal([false, false, true], feed.Items.Where(x => x.EntityId == id).OrderBy(x => x.Cursor).Select(x => x.Deleted));
+        Assert.All(feed.Items.Where(x => x.EntityId == id), x => Assert.Equal("DayTemplate", x.EntityType));
+        Assert.Empty((await ReadAsync<Page<DayTemplateView>>(await owner.GetAsync("api/v1/planner/templates"))).Items);
     }
 
     private static Task<MutationResult[]> PushAsync(HttpClient client, params SyncMutation[] mutations) =>

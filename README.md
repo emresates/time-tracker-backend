@@ -6,7 +6,7 @@ LifeTracker mobil uygulamasının zaman takibi, proje yönetimi ve cihazlar aras
 
 `src/LifeTracker.Api`, ASP.NET Core 10 üzerinde çalışan tek üretim projesidir. Controller'lar HTTP sözleşmesini, servisler iş kurallarını, EF Core/Npgsql ise PostgreSQL erişimini yönetir. İstek ve yanıtlar DTO kullanır. İş kuralları deterministiktir. Test projeleri xUnit, ASP.NET Core TestServer ve PostgreSQL Testcontainers kullanır.
 
-İlk migration `Users`, `UserSettings`, `Sessions`, `RefreshTokens`, `AccountTokens`, `Categories`, `Projects`, `Tasks`, `TimeEntries`, `Timers`, `TimerSegments`, `SyncChanges` ve `MutationReceipts` tablolarını oluşturur. `PlannerSync` migration'ı `PlannerItems`, `PlannerSeries` ve `PlannerOccurrences` tablolarını ekler. Kayıt ilişkileri kullanıcı kimliğini içerir. Hesap silme işleminde bu tablolardaki kullanıcı verileri birlikte silinir. Genel başlangıç verisi eklenmez.
+İlk migration `Users`, `UserSettings`, `Sessions`, `RefreshTokens`, `AccountTokens`, `Categories`, `Projects`, `Tasks`, `TimeEntries`, `Timers`, `TimerSegments`, `SyncChanges` ve `MutationReceipts` tablolarını oluşturur. `PlannerSync` migration'ı `PlannerItems`, `PlannerSeries` ve `PlannerOccurrences` tablolarını, `DayTemplates` migration'ı `DayTemplates` tablosunu ekler. Kayıt ilişkileri kullanıcı kimliğini içerir. Hesap silme işleminde bu tablolardaki kullanıcı verileri birlikte silinir. Genel başlangıç verisi eklenmez.
 
 ## Yerel geliştirme
 
@@ -60,6 +60,7 @@ Kaynaklar `/api/v1` altında sunulur. JWT gerektiren uçlara `Authorization: Bea
 | `/categories`, `/projects`, `/tasks`, `/time-entries` | GET liste, GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
 | `/projects/{id}/summary` | GET görev ilerlemesi, kayıtlı süre ve tahmin farkı |
 | `/planner/items`, `/planner/series`, `/planner/occurrences` | GET liste (`from`, `to` gün aralığı; occurrence için `seriesId`), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
+| `/planner/templates` | GET liste (ada göre), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
 | `/timer` | GET active. POST start, repeat, pause, resume, stop, cancel. |
 | `/sync` | POST push. GET pull, bootstrap, status. |
 
@@ -73,6 +74,7 @@ Planlayıcı kayıtları kullanıcının yerel takvim gününe bağlıdır: `dat
 - `PlannerSeries`: tekrarlanan blok. `rule` RFC 5545 RRULE alt kümesidir: `frequency` (`Daily`, `Weekly`, `Monthly`, `Yearly`), `interval` 1–365, `byWeekday` (0 = Pazar … 6 = Cumartesi, yalnızca haftalık; boşsa başlangıç gününün haftanın günü), `until` (başlangıçtan önce olamaz), `count` 1–10000. Hafta pazartesi başlar. Occurrence'ları istemci üretir.
 - `PlannerOccurrence`: serinin tek bir tarihine ait değişiklik (`seriesId`, `date`, `skipped`, `completed`, isteğe bağlı `startMinute`, `durationMinutes`, `title`). Seri ve tarih başına tek canlı kayıt vardır. Silinmiş bir kimlikle yeniden oluşturma kaydı daha yüksek sürümle geri getirir, böylece istemciler kimliği (seri, tarih) çiftinden türetebilir.
 - Seri silinince ona ait occurrence kayıtları da aynı transaction'da silinir ve değişiklik günlüğüne tombstone olarak yazılır. Bağlı proje ve kategori kullanıcıya ait olmalıdır.
+- `DayTemplate`: gün şablonu (`name` 1–60 karakter, `blocks` 1–50 blok: `title`, `startMinute`, `durationMinutes`, `notes`, `color`, `projectId`, `categoryId`). Bloklar tek bir jsonb kolonunda tutulur ve başlangıç saatine göre sıralı döner. Hesap başına en fazla 50 şablon vardır. Bağlı proje ve kategori kullanıcıya ait olmalıdır; arşivli olanlara izin verilir. Şablonu bir güne uygulamak istemcide olur: istemci bloklardan normal `PlannerItem` kayıtları oluşturur. Sync `entityType` değeri `DayTemplate`'tir.
 
 Başarılı veri yanıtları `success`, `data`, `message` zarfını kullanır. Silme ve oturum kapatma gibi gövdesiz yanıtlar 204 döner. Hatalar Problem Details içinde `status`, `title`, `detail`, `errorCode`, `traceId` ve `errors` alanlarını kullanır.
 

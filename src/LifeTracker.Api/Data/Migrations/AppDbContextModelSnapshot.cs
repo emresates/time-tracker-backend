@@ -105,6 +105,41 @@ namespace LifeTracker.Api.Data.Migrations
                     b.ToTable("Categories");
                 });
 
+            modelBuilder.Entity("LifeTracker.Api.Models.DayTemplate", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(60)
+                        .HasColumnType("character varying(60)");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
+
+                    b.HasKey("Id");
+
+                    b.HasAlternateKey("UserId", "Id");
+
+                    b.HasIndex("UserId", "Name");
+
+                    b.ToTable("DayTemplates");
+                });
+
             modelBuilder.Entity("LifeTracker.Api.Models.MutationReceipt", b =>
                 {
                     b.Property<Guid>("UserId")
@@ -799,6 +834,51 @@ namespace LifeTracker.Api.Data.Migrations
                         .HasForeignKey("UserId", "ParentCategoryId")
                         .HasPrincipalKey("UserId", "Id")
                         .OnDelete(DeleteBehavior.NoAction);
+                });
+
+            modelBuilder.Entity("LifeTracker.Api.Models.DayTemplate", b =>
+                {
+                    b.HasOne("LifeTracker.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.OwnsMany("LifeTracker.Api.Models.DayTemplateBlock", "Blocks", b1 =>
+                        {
+                            b1.Property<Guid>("DayTemplateId");
+
+                            b1.Property<int>("__synthesizedOrdinal")
+                                .ValueGeneratedOnAdd();
+
+                            b1.Property<Guid?>("CategoryId");
+
+                            b1.Property<string>("Color");
+
+                            b1.Property<int>("DurationMinutes");
+
+                            b1.Property<string>("Notes");
+
+                            b1.Property<Guid?>("ProjectId");
+
+                            b1.Property<int>("StartMinute");
+
+                            b1.Property<string>("Title")
+                                .IsRequired();
+
+                            b1.HasKey("DayTemplateId", "__synthesizedOrdinal");
+
+                            b1.ToTable("DayTemplates");
+
+                            b1
+                                .ToJson("Blocks")
+                                .HasColumnType("jsonb");
+
+                            b1.WithOwner()
+                                .HasForeignKey("DayTemplateId");
+                        });
+
+                    b.Navigation("Blocks");
                 });
 
             modelBuilder.Entity("LifeTracker.Api.Models.MutationReceipt", b =>

@@ -76,3 +76,25 @@ public sealed class PlannerQuery
     public DateOnly? To { get; init; }
     public Guid? SeriesId { get; init; }
 }
+
+public sealed record DayTemplateBlockInput(
+    [Required, MaxLength(120)] string Title,
+    [Range(0, 1439)] int StartMinute,
+    [Range(5, 1440)] int DurationMinutes,
+    [MaxLength(2000)] string? Notes = null,
+    [MaxLength(20)] string? Color = null,
+    Guid? ProjectId = null,
+    Guid? CategoryId = null);
+
+/// <summary>A named day plan. Blocks are kept in start-time order; 1 to 50 blocks.</summary>
+public sealed record DayTemplateInput(
+    [Required, MaxLength(60)] string Name,
+    [Required, MinLength(1), MaxLength(50)] DayTemplateBlockInput[] Blocks);
+
+public sealed record DayTemplateView(Guid Id, DayTemplateInput Data, long Version, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt)
+{
+    public static DayTemplateView From(DayTemplate x) => new(x.Id,
+        new(x.Name, x.Blocks.Select(b => new DayTemplateBlockInput(b.Title, b.StartMinute, b.DurationMinutes, b.Notes, b.Color,
+            b.ProjectId, b.CategoryId)).ToArray()),
+        x.Version, x.CreatedAt, x.UpdatedAt);
+}

@@ -102,3 +102,35 @@ public sealed class PlannerOccurrencesController(WorkService work) : ApiControll
         return NoContent();
     }
 }
+
+/// <summary>Day templates: named day plans. Clients apply one to a date by creating planner items from its blocks.</summary>
+[Route("api/v1/planner/templates")]
+public sealed class DayTemplatesController(WorkService work) : ApiControllerBase
+{
+    [HttpGet]
+    public async Task<ApiResponse<Page<DayTemplateView>>> List([FromQuery] PlannerQuery query, CancellationToken ct) =>
+        ApiResponse<Page<DayTemplateView>>.Ok(await work.DayTemplatesAsync(UserId, query, ct));
+
+    [HttpGet("{id:guid}")]
+    public async Task<ApiResponse<DayTemplateView>> Get(Guid id, CancellationToken ct) =>
+        ApiResponse<DayTemplateView>.Ok(await work.GetAsync<DayTemplate, DayTemplateView>(UserId, id, DayTemplateView.From, ct));
+
+    [HttpPost]
+    public async Task<ActionResult<ApiResponse<DayTemplateView>>> Create(CreateResource<DayTemplateInput> request, CancellationToken ct)
+    {
+        var id = request.Id ?? Guid.CreateVersion7();
+        var result = await work.SaveDayTemplateAsync(UserId, id, 0, request.Data, ct);
+        return CreatedAtAction(nameof(Get), new { id }, ApiResponse<DayTemplateView>.Ok(result));
+    }
+
+    [HttpPut("{id:guid}")]
+    public async Task<ApiResponse<DayTemplateView>> Update(Guid id, UpdateResource<DayTemplateInput> request, CancellationToken ct) =>
+        ApiResponse<DayTemplateView>.Ok(await work.SaveDayTemplateAsync(UserId, id, request.Version, request.Data, ct));
+
+    [HttpDelete("{id:guid}")]
+    public async Task<IActionResult> Delete(Guid id, [FromQuery, Range(1, long.MaxValue)] long version, CancellationToken ct)
+    {
+        await work.DeleteAsync(UserId, nameof(DayTemplate), id, version, ct);
+        return NoContent();
+    }
+}

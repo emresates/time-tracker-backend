@@ -23,6 +23,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<PlannerItem> PlannerItems => Set<PlannerItem>();
     public DbSet<PlannerSeries> PlannerSeries => Set<PlannerSeries>();
     public DbSet<PlannerOccurrence> PlannerOccurrences => Set<PlannerOccurrence>();
+    public DbSet<DayTemplate> DayTemplates => Set<DayTemplate>();
     public DbSet<SyncChange> SyncChanges => Set<SyncChange>();
     public DbSet<MutationReceipt> MutationReceipts => Set<MutationReceipt>();
 
@@ -132,6 +133,12 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         occurrences.Property(x => x.Title).HasMaxLength(120);
         occurrences.HasOne<PlannerSeries>().WithMany().HasForeignKey(x => new { x.UserId, x.SeriesId })
             .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+
+        // Blocks live in one jsonb column: they are only read and written with their template.
+        var templates = Owned<DayTemplate>(model);
+        templates.HasIndex(x => new { x.UserId, x.Name });
+        templates.Property(x => x.Name).HasMaxLength(60);
+        templates.OwnsMany(x => x.Blocks, b => b.ToJson());
 
         model.Entity<SyncChange>(e =>
         {

@@ -9,7 +9,7 @@
 | Hesap e-postaları | Hash'li tek kullanımlık token ve STARTTLS üzerinden SMTP gönderimi. Gerçek SMTP teslimatı henüz test edilmedi. |
 | Kategori, proje ve görev | CRUD, sayfalama, filtreler, arama, kategori ve görev döngü kontrolü, arşivleme, proje süre ve ilerleme özeti |
 | Zaman takibi | Kalıcı timer segmentleri, sürüm kontrolü, transaction içinde durdurma ve tekrar güvenliği, manuel süre kayıtları ve etiketler |
-| Planlayıcı | Tek seferlik bloklar, tekrarlayan seriler (RRULE alt kümesi: günlük/haftalık/aylık/yıllık, aralık, haftanın günleri, until, count) ve tarih bazlı occurrence değişiklikleri. REST ve sync, doğrulama, seri silmede occurrence tombstone'ları, `PlannerSync` migration'ı |
+| Planlayıcı | Tek seferlik bloklar, tekrarlayan seriler (RRULE alt kümesi: günlük/haftalık/aylık/yıllık, aralık, haftanın günleri, until, count) ve tarih bazlı occurrence değişiklikleri. REST ve sync, doğrulama, seri silmede occurrence tombstone'ları, `PlannerSync` migration'ı. Gün şablonları (`DayTemplate`): ad ve jsonb blok listesi, REST ve sync, doğrulama, hesap başına 50 şablon sınırı, `DayTemplates` migration'ı |
 | Senkronizasyon | Kategori, proje, görev, süre kaydı ve planlayıcı kayıtları push/pull. Timer değişiklikleri pull ile okunur. Cihaz kimliği, conflict, tombstone ve commit sıralı cursor. |
 | Çalıştırma | Dockerfile, geliştirme Compose tanımı, ortam değişkeni örneği ve ayrı migration komutu |
 
@@ -34,6 +34,8 @@
 8. Kalan güvenlik, ölçek ve entegrasyon çalışmaları. Özellikle çok instance rate limit, hesap e-postası zamanlama farkları, oturum/token temizliği, saklama süreleri, gerçek SMTP testi ve üretim dağıtım doğrulaması.
 
 ## Doğrulama
+
+- 2026-12-02 gün şablonu eklemesinden sonra `dotnet test`: 7 unit ve 7 PostgreSQL Testcontainers entegrasyon testi geçti (yeni test: şablon sync, doğrulama, sürüm çakışması, tombstone, sahiplik). Test fixture'ında JWT süresi artık test saatine göre doğrulanıyor; önceden saati ileri alan bir testten sonra yapılan login'ler 401 alıyordu.
 
 - 2026-12-01 planlayıcı eklemesinden sonra `dotnet test`: 7 unit ve 6 PostgreSQL Testcontainers entegrasyon testi geçti (yeni test: seri/occurrence sync, doğrulama, kimlik geri getirme, seri silmede cascade, sahiplik). `PlannerSync` migration'ı geliştirme veritabanına uygulandı; mobil uygulamanın canlı testleri bu backend'e karşı geçti.
 - Release test çalıştırmasında 7 unit ve 5 PostgreSQL Testcontainers entegrasyon testi geçti.
