@@ -8,7 +8,7 @@ using TaskStatus = LifeTracker.Api.Models.TaskStatus;
 
 namespace LifeTracker.Api.Services;
 
-public sealed class WorkService(AppDbContext db, TimeProvider clock, IValidator<ActivityInput> activityValidator)
+public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IValidator<ActivityInput> activityValidator)
 {
     public Task<Page<CategoryView>> CategoriesAsync(Guid user, ListQuery query, CancellationToken ct)
     {
@@ -216,6 +216,16 @@ public sealed class WorkService(AppDbContext db, TimeProvider clock, IValidator<
                 break;
             case nameof(TimeEntry):
                 row = await ExistingAsync<TimeEntry>(user, id, version, ct);
+                break;
+            case nameof(PlannerItem):
+                row = await ExistingAsync<PlannerItem>(user, id, version, ct);
+                break;
+            case nameof(PlannerSeries):
+                row = await ExistingAsync<PlannerSeries>(user, id, version, ct);
+                await DeleteSeriesOccurrencesAsync(user, id, clock.GetUtcNow(), ct);
+                break;
+            case nameof(PlannerOccurrence):
+                row = await ExistingAsync<PlannerOccurrence>(user, id, version, ct);
                 break;
             default:
                 throw ApiException.Invalid("Unsupported entity type.");

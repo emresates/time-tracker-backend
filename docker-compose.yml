@@ -20,6 +20,6 @@ services:
         condition: service_healthy
     env_file: ${LIFETRACKER_ENV_FILE:-.env}
     ports:
-      - "127.0.0.1:${LIFETRACKER_PORT:-8080}:8080"
+      - "${LIFETRACKER_BIND:-127.0.0.1}:${LIFETRACKER_PORT:-8080}:8080"
 volumes:
   lifetracker-db:

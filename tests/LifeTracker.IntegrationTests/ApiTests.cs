@@ -234,6 +234,77 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
         Assert.NotNull((await db.Categories.FindAsync(id))!.DeletedAt);
     }
 
+    [Fact]
+    public async Task PlannerSeriesOccurrencesSyncReviveAndCascade()
+    {
+        using var owner = fixture.App.CreateClient();
+        using var other = fixture.App.CreateClient();
+        var device = Guid.NewGuid();
+        await LoginNewAsync(owner, device);
+        var otherDevice = Guid.NewGuid();
+        await LoginNewAsync(other, otherDevice);
+        var start = await ReadAsync<SyncStatus>(await owner.GetAsync("api/v1/sync/status"));
+        SyncMutation Mutation(string type, Guid id, MutationOperation operation, long version, object? payload) =>
+            new(Guid.NewGuid(), type, id, operation, version,
+                payload is null ? null : JsonSerializer.SerializeToElement(payload, Json), null, device);
+
+        var seriesId = Guid.NewGuid();
+        var monday = new DateOnly(2026, 12, 7);
+        var series = new PlannerSeriesInput("Spor", monday, 18 * 60, 60,
+            new(RecurrenceFrequency.Weekly, 1, [5, 1, 3, 1]), Color: "green");
+        var created = Assert.Single(await PushAsync(owner, Mutation("PlannerSeries", seriesId, MutationOperation.Create, 0, series)));
+        Assert.True(created.Applied, created.Detail);
+        var view = created.Data!.Value.Deserialize<PlannerSeriesView>(Json)!;
+        Assert.Equal([1, 3, 5], view.Data.Rule.ByWeekday!);
+        Assert.Equal("Weekly", created.Data!.Value.GetProperty("data").GetProperty("rule").GetProperty("frequency").GetString());
+        Assert.Equal("2026-12-07", created.Data!.Value.GetProperty("data").GetProperty("startDate").GetString());
+
+        // A weekly rule without days repeats on the start weekday; daily rules cannot carry days; UNTIL cannot precede the start.
+        var defaults = await PostAsync<PlannerSeriesView>(owner, "planner/series", new CreateResource<PlannerSeriesInput>(null,
+            new("Toplantı", monday, 600, 60, new(RecurrenceFrequency.Weekly))));
+        Assert.Equal([1], defaults.Data.Rule.ByWeekday!);
+        var invalid = await PushAsync(owner,
+            Mutation("PlannerSeries", Guid.NewGuid(), MutationOperation.Create, 0, series with { Rule = new(RecurrenceFrequency.Daily, 1, [1]) }),
+            Mutation("PlannerSeries", Guid.NewGuid(), MutationOperation.Create, 0, series with { Rule = new(RecurrenceFrequency.Daily, Until: monday.AddDays(-1)) }),
+            Mutation("PlannerItem", Guid.NewGuid(), MutationOperation.Create, 0, new PlannerItemInput("  ", monday, 600, 30)),
+            Mutation("PlannerItem", Guid.NewGuid(), MutationOperation.Create, 0, new PlannerItemInput("Late", monday, 1440, 30)));
+        Assert.All(invalid, x => Assert.Equal("validation_error", x.ErrorCode));
+
+        var occurrenceId = Guid.NewGuid();
+        var done = new PlannerOccurrenceInput(seriesId, monday.AddDays(2), Completed: true, StartMinute: 19 * 60);
+        Assert.True(Assert.Single(await PushAsync(owner, Mutation("PlannerOccurrence", occurrenceId, MutationOperation.Create, 0, done))).Applied);
+        var early = await PushAsync(owner, Mutation("PlannerOccurrence", Guid.NewGuid(), MutationOperation.Create, 0, done with { Date = monday.AddDays(-7) }));
+        Assert.Equal("validation_error", Assert.Single(early).ErrorCode);
+        var duplicate = await PushAsync(owner, Mutation("PlannerOccurrence", Guid.NewGuid(), MutationOperation.Create, 0, done));
+        Assert.Equal("duplicate_resource", Assert.Single(duplicate).ErrorCode);
+
+        // Deleting and re-creating the same (deterministic) occurrence id revives the row with a higher version.
+        Assert.True(Assert.Single(await PushAsync(owner, Mutation("PlannerOccurrence", occurrenceId, MutationOperation.Delete, 1, null))).Applied);
+        var revived = Assert.Single(await PushAsync(owner, Mutation("PlannerOccurrence", occurrenceId, MutationOperation.Create, 0, done with { Skipped = true })));
+        Assert.True(revived.Applied, revived.Detail);
+        Assert.Equal(3, revived.Data!.Value.GetProperty("version").GetInt64());
+
+        var item = await PostAsync<PlannerItemView>(owner, "planner/items", new CreateResource<PlannerItemInput>(null,
+            new("Kitap", monday, 22 * 60, 30, Notes: "  ")));
+        Assert.Null(item.Data.Notes);
+        var window = await ReadAsync<Page<PlannerItemView>>(await owner.GetAsync("api/v1/planner/items?from=2026-12-07&to=2026-12-07"));
+        Assert.Equal(item.Id, Assert.Single(window.Items).Id);
+        Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"api/v1/planner/series/{seriesId}")).StatusCode);
+        var foreign = await PushAsync(other, new SyncMutation(Guid.NewGuid(), "PlannerOccurrence", Guid.NewGuid(), MutationOperation.Create, 0,
+            JsonSerializer.SerializeToElement(done, Json), null, otherDevice));
+        Assert.Equal("not_found", Assert.Single(foreign).ErrorCode);
+
+        // Deleting the series tombstones its occurrence changes in the same transaction.
+        Assert.True(Assert.Single(await PushAsync(owner, Mutation("PlannerSeries", seriesId, MutationOperation.Delete, 1, null))).Applied);
+        var feed = await ReadAsync<SyncPage>(await owner.GetAsync($"api/v1/sync/pull?after={start.LatestCursor}&pageSize=250"));
+        var last = feed.Items.Where(x => x.EntityId == occurrenceId).MaxBy(x => x.Cursor)!;
+        Assert.True(last.Deleted);
+        Assert.Equal("PlannerOccurrence", last.EntityType);
+        Assert.Contains(feed.Items, x => x.EntityId == seriesId && x.Deleted);
+        var orphan = await PushAsync(owner, Mutation("PlannerOccurrence", Guid.NewGuid(), MutationOperation.Create, 0, done with { Date = monday.AddDays(4) }));
+        Assert.Equal("not_found", Assert.Single(orphan).ErrorCode);
+    }
+
     private static Task<MutationResult[]> PushAsync(HttpClient client, params SyncMutation[] mutations) =>
         PostAsync<MutationResult[]>(client, "sync/push", new SyncPush(mutations));
 

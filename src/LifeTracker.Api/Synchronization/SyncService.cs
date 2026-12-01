@@ -94,6 +94,9 @@ public sealed class SyncService(AppDbContext db, WorkService work, TimeProvider 
                 nameof(Project) => await work.ApplyProjectAsync(user, id, version, Read<ProjectInput>(mutation), ct),
                 nameof(ProjectTask) => await work.ApplyTaskAsync(user, id, version, Read<TaskInput>(mutation), ct),
                 nameof(TimeEntry) => await work.ApplyEntryAsync(user, id, version, Read<TimeEntryInput>(mutation), ct),
+                nameof(PlannerItem) => await work.ApplyPlannerItemAsync(user, id, version, Read<PlannerItemInput>(mutation), ct),
+                nameof(PlannerSeries) => await work.ApplyPlannerSeriesAsync(user, id, version, Read<PlannerSeriesInput>(mutation), ct),
+                nameof(PlannerOccurrence) => await work.ApplyPlannerOccurrenceAsync(user, id, version, Read<PlannerOccurrenceInput>(mutation), ct),
                 _ => throw ApiException.Invalid("This entity type cannot be written through sync.")
             };
         }

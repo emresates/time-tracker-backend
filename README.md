@@ -6,7 +6,7 @@ LifeTracker mobil uygulamasının zaman takibi, proje yönetimi ve cihazlar aras
 
 `src/LifeTracker.Api`, ASP.NET Core 10 üzerinde çalışan tek üretim projesidir. Controller'lar HTTP sözleşmesini, servisler iş kurallarını, EF Core/Npgsql ise PostgreSQL erişimini yönetir. İstek ve yanıtlar DTO kullanır. İş kuralları deterministiktir. Test projeleri xUnit, ASP.NET Core TestServer ve PostgreSQL Testcontainers kullanır.
 
-İlk migration `Users`, `UserSettings`, `Sessions`, `RefreshTokens`, `AccountTokens`, `Categories`, `Projects`, `Tasks`, `TimeEntries`, `Timers`, `TimerSegments`, `SyncChanges` ve `MutationReceipts` tablolarını oluşturur. Kayıt ilişkileri kullanıcı kimliğini içerir. Hesap silme işleminde bu tablolardaki kullanıcı verileri birlikte silinir. Genel başlangıç verisi eklenmez.
+İlk migration `Users`, `UserSettings`, `Sessions`, `RefreshTokens`, `AccountTokens`, `Categories`, `Projects`, `Tasks`, `TimeEntries`, `Timers`, `TimerSegments`, `SyncChanges` ve `MutationReceipts` tablolarını oluşturur. `PlannerSync` migration'ı `PlannerItems`, `PlannerSeries` ve `PlannerOccurrences` tablolarını ekler. Kayıt ilişkileri kullanıcı kimliğini içerir. Hesap silme işleminde bu tablolardaki kullanıcı verileri birlikte silinir. Genel başlangıç verisi eklenmez.
 
 ## Yerel geliştirme
 
@@ -59,10 +59,20 @@ Kaynaklar `/api/v1` altında sunulur. JWT gerektiren uçlara `Authorization: Bea
 | `/users/me` | GET profil, PUT profil, DELETE mevcut parolayla hesap silme, POST change-password |
 | `/categories`, `/projects`, `/tasks`, `/time-entries` | GET liste, GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
 | `/projects/{id}/summary` | GET görev ilerlemesi, kayıtlı süre ve tahmin farkı |
+| `/planner/items`, `/planner/series`, `/planner/occurrences` | GET liste (`from`, `to` gün aralığı; occurrence için `seriesId`), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
 | `/timer` | GET active. POST start, repeat, pause, resume, stop, cancel. |
 | `/sync` | POST push. GET pull, bootstrap, status. |
 
 Liste sorgularında `pageNumber` ve `pageSize` kullanılır. Varsayılan sayfa boyutu 25 ve maksimum 100'dür. `search` metin arar. `descending=true` sıralamayı tersine çevirir. Kategori, proje ve görevler `sortOrder`, süre kayıtları `startedAt` ile sıralanır. Eşitlikte UUID kullanılır. `categoryId`, `projectId`, `includeArchived`, `projectStatus`, `taskStatus`, `priority`, `from` ve `until` ilgili listeye göre uygulanır.
+
+### Planlayıcı ve tekrarlayan aktiviteler
+
+Planlayıcı kayıtları kullanıcının yerel takvim gününe bağlıdır: `date`/`startDate` `YYYY-MM-DD`, `startMinute` gece yarısından sonraki dakika (0–1439), `durationMinutes` 5–1440. Üç kayıt türü sync push/pull ile de yazılır ve okunur (`entityType`: `PlannerItem`, `PlannerSeries`, `PlannerOccurrence`).
+
+- `PlannerItem`: tek seferlik blok (`title`, `date`, `startMinute`, `durationMinutes`, `notes`, `color`, `projectId`, `categoryId`, `completed`).
+- `PlannerSeries`: tekrarlanan blok. `rule` RFC 5545 RRULE alt kümesidir: `frequency` (`Daily`, `Weekly`, `Monthly`, `Yearly`), `interval` 1–365, `byWeekday` (0 = Pazar … 6 = Cumartesi, yalnızca haftalık; boşsa başlangıç gününün haftanın günü), `until` (başlangıçtan önce olamaz), `count` 1–10000. Hafta pazartesi başlar. Occurrence'ları istemci üretir.
+- `PlannerOccurrence`: serinin tek bir tarihine ait değişiklik (`seriesId`, `date`, `skipped`, `completed`, isteğe bağlı `startMinute`, `durationMinutes`, `title`). Seri ve tarih başına tek canlı kayıt vardır. Silinmiş bir kimlikle yeniden oluşturma kaydı daha yüksek sürümle geri getirir, böylece istemciler kimliği (seri, tarih) çiftinden türetebilir.
+- Seri silinince ona ait occurrence kayıtları da aynı transaction'da silinir ve değişiklik günlüğüne tombstone olarak yazılır. Bağlı proje ve kategori kullanıcıya ait olmalıdır.
 
 Başarılı veri yanıtları `success`, `data`, `message` zarfını kullanır. Silme ve oturum kapatma gibi gövdesiz yanıtlar 204 döner. Hatalar Problem Details içinde `status`, `title`, `detail`, `errorCode`, `traceId` ve `errors` alanlarını kullanır.
 

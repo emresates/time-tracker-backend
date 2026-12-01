@@ -20,6 +20,9 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<TimeEntry> TimeEntries => Set<TimeEntry>();
     public DbSet<TimerSession> Timers => Set<TimerSession>();
     public DbSet<TimerSegment> TimerSegments => Set<TimerSegment>();
+    public DbSet<PlannerItem> PlannerItems => Set<PlannerItem>();
+    public DbSet<PlannerSeries> PlannerSeries => Set<PlannerSeries>();
+    public DbSet<PlannerOccurrence> PlannerOccurrences => Set<PlannerOccurrence>();
     public DbSet<SyncChange> SyncChanges => Set<SyncChange>();
     public DbSet<MutationReceipt> MutationReceipts => Set<MutationReceipt>();
 
@@ -97,6 +100,39 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             e.HasOne<TimerSession>().WithMany().HasForeignKey(x => x.TimerSessionId).OnDelete(DeleteBehavior.Cascade);
             e.HasIndex(x => x.TimerSessionId).IsUnique().HasFilter("\"EndedAt\" IS NULL");
         });
+        var plannerItems = Owned<PlannerItem>(model);
+        plannerItems.HasIndex(x => new { x.UserId, x.Date });
+        plannerItems.Property(x => x.Title).HasMaxLength(120);
+        plannerItems.Property(x => x.Color).HasMaxLength(20);
+        plannerItems.ToTable(t => t.HasCheckConstraint("CK_PlannerItems_Block",
+            "\"StartMinute\" BETWEEN 0 AND 1439 AND \"DurationMinutes\" BETWEEN 5 AND 1440"));
+        plannerItems.HasOne<Project>().WithMany().HasForeignKey(x => new { x.UserId, x.ProjectId })
+            .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+        plannerItems.HasOne<Category>().WithMany().HasForeignKey(x => new { x.UserId, x.CategoryId })
+            .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+
+        var plannerSeries = Owned<PlannerSeries>(model);
+        plannerSeries.HasIndex(x => new { x.UserId, x.StartDate });
+        plannerSeries.Property(x => x.Title).HasMaxLength(120);
+        plannerSeries.Property(x => x.Color).HasMaxLength(20);
+        plannerSeries.ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_PlannerSeries_Block",
+                "\"StartMinute\" BETWEEN 0 AND 1439 AND \"DurationMinutes\" BETWEEN 5 AND 1440");
+            t.HasCheckConstraint("CK_PlannerSeries_Rule",
+                "\"Interval\" BETWEEN 1 AND 365 AND (\"Count\" IS NULL OR \"Count\" BETWEEN 1 AND 10000) AND (\"Until\" IS NULL OR \"Until\" >= \"StartDate\")");
+        });
+        plannerSeries.HasOne<Project>().WithMany().HasForeignKey(x => new { x.UserId, x.ProjectId })
+            .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+        plannerSeries.HasOne<Category>().WithMany().HasForeignKey(x => new { x.UserId, x.CategoryId })
+            .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+
+        var occurrences = Owned<PlannerOccurrence>(model);
+        occurrences.HasIndex(x => new { x.UserId, x.SeriesId, x.Date }).IsUnique().HasFilter("\"DeletedAt\" IS NULL");
+        occurrences.Property(x => x.Title).HasMaxLength(120);
+        occurrences.HasOne<PlannerSeries>().WithMany().HasForeignKey(x => new { x.UserId, x.SeriesId })
+            .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+
         model.Entity<SyncChange>(e =>
         {
             e.HasKey(x => x.Cursor);

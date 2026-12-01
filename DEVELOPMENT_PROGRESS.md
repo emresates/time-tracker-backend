@@ -9,7 +9,8 @@
 | Hesap e-postaları | Hash'li tek kullanımlık token ve STARTTLS üzerinden SMTP gönderimi. Gerçek SMTP teslimatı henüz test edilmedi. |
 | Kategori, proje ve görev | CRUD, sayfalama, filtreler, arama, kategori ve görev döngü kontrolü, arşivleme, proje süre ve ilerleme özeti |
 | Zaman takibi | Kalıcı timer segmentleri, sürüm kontrolü, transaction içinde durdurma ve tekrar güvenliği, manuel süre kayıtları ve etiketler |
-| Senkronizasyon | Kategori, proje, görev ve süre kaydı push/pull. Timer değişiklikleri pull ile okunur. Cihaz kimliği, conflict, tombstone ve commit sıralı cursor. |
+| Planlayıcı | Tek seferlik bloklar, tekrarlayan seriler (RRULE alt kümesi: günlük/haftalık/aylık/yıllık, aralık, haftanın günleri, until, count) ve tarih bazlı occurrence değişiklikleri. REST ve sync, doğrulama, seri silmede occurrence tombstone'ları, `PlannerSync` migration'ı |
+| Senkronizasyon | Kategori, proje, görev, süre kaydı ve planlayıcı kayıtları push/pull. Timer değişiklikleri pull ile okunur. Cihaz kimliği, conflict, tombstone ve commit sıralı cursor. |
 | Çalıştırma | Dockerfile, geliştirme Compose tanımı, ortam değişkeni örneği ve ayrı migration komutu |
 
 ## Teknik kararlar
@@ -23,7 +24,7 @@
 
 ## Kalan geliştirme sırası
 
-1. Planner, takvim ve tekrarlama. Yerel tarih, zaman dilimi, DST ve occurrence override testlerini tamamla. Planner bağlantısını timer ve süre kayıtlarına ekle.
+1. Planner için sunucu tarafında occurrence açılımı (`.ics` veya genişletilmiş liste) ve planner bağlantısının timer/süre kayıtlarına eklenmesi. Kurallar şu an istemcide açılıyor.
 2. Zaman bütçeleri, çok alanlı custom tracker ve immutable schema revision. Tip doğrulama ve tarih SQL indekslerini ekle.
 3. Hedefler ve streak; ardından segment bazlı analytics, özel grafikler ve güvenli formüller.
 4. Dashboard ve tracker şablonları; yeni kayıt türlerini aynı sürüm ve değişiklik günlüğüne bağla.
@@ -34,6 +35,7 @@
 
 ## Doğrulama
 
+- 2026-12-01 planlayıcı eklemesinden sonra `dotnet test`: 7 unit ve 6 PostgreSQL Testcontainers entegrasyon testi geçti (yeni test: seri/occurrence sync, doğrulama, kimlik geri getirme, seri silmede cascade, sahiplik). `PlannerSync` migration'ı geliştirme veritabanına uygulandı; mobil uygulamanın canlı testleri bu backend'e karşı geçti.
 - Release test çalıştırmasında 7 unit ve 5 PostgreSQL Testcontainers entegrasyon testi geçti.
 - EF Core modelinde migration dışında kalan değişiklik bulunmadı.
 - İzole Docker Compose ortamında ilk migration uygulandı. İkinci çalıştırma yeni migration uygulamadan tamamlandı. Her iki health ucu sağlıklı döndü, OpenAPI 33 yol yayımladı ve API UID 1654 ile çalıştı.
