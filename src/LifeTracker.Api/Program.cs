@@ -45,6 +45,7 @@ builder.Services.AddScoped<AccountsService>();
 builder.Services.AddScoped<WorkService>();
 builder.Services.AddScoped<TimerService>();
 builder.Services.AddScoped<SyncService>();
+builder.Services.AddScoped<AnalyticsService>();
 builder.Services.AddSingleton<IValidator<ActivityInput>, ActivityValidator>();
 
 builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connection));

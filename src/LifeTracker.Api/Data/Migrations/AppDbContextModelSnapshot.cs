@@ -455,6 +455,87 @@ namespace LifeTracker.Api.Data.Migrations
                         });
                 });
 
+            modelBuilder.Entity("LifeTracker.Api.Models.PomodoroSession", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("BreakSeconds")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid?>("CategoryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("CompletedRounds")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Description")
+                        .HasMaxLength(4000)
+                        .HasColumnType("character varying(4000)");
+
+                    b.Property<DateTimeOffset>("EndedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("FocusMinutes")
+                        .HasColumnType("integer");
+
+                    b.Property<long>("FocusSeconds")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("InterruptedRounds")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("LongBreakMinutes")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("ProjectId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("ProjectTaskId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("ShortBreakMinutes")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
+
+                    b.HasKey("Id");
+
+                    b.HasAlternateKey("UserId", "Id");
+
+                    b.HasIndex("UserId", "CategoryId");
+
+                    b.HasIndex("UserId", "StartedAt");
+
+                    b.HasIndex("UserId", "ProjectId", "ProjectTaskId");
+
+                    b.ToTable("PomodoroSessions", t =>
+                        {
+                            t.HasCheckConstraint("CK_PomodoroSessions_Interval", "\"EndedAt\" > \"StartedAt\" AND \"EndedAt\" - \"StartedAt\" <= interval '7 days' AND \"FocusSeconds\" BETWEEN 0 AND 604800 AND \"BreakSeconds\" BETWEEN 0 AND 604800 AND \"FocusSeconds\" + \"BreakSeconds\" <= extract(epoch from (\"EndedAt\" - \"StartedAt\")) + 60");
+
+                            t.HasCheckConstraint("CK_PomodoroSessions_Rounds", "\"CompletedRounds\" BETWEEN 0 AND 1000 AND \"InterruptedRounds\" BETWEEN 0 AND 1000");
+
+                            t.HasCheckConstraint("CK_PomodoroSessions_Settings", "\"FocusMinutes\" BETWEEN 1 AND 180 AND \"ShortBreakMinutes\" BETWEEN 1 AND 60 AND \"LongBreakMinutes\" BETWEEN 1 AND 120");
+                        });
+                });
+
             modelBuilder.Entity("LifeTracker.Api.Models.Project", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1057,6 +1138,33 @@ namespace LifeTracker.Api.Data.Migrations
                         .WithMany()
                         .HasForeignKey("UserId", "ProjectId")
                         .HasPrincipalKey("UserId", "Id")
+                        .OnDelete(DeleteBehavior.NoAction);
+                });
+
+            modelBuilder.Entity("LifeTracker.Api.Models.PomodoroSession", b =>
+                {
+                    b.HasOne("LifeTracker.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("LifeTracker.Api.Models.Category", null)
+                        .WithMany()
+                        .HasForeignKey("UserId", "CategoryId")
+                        .HasPrincipalKey("UserId", "Id")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.HasOne("LifeTracker.Api.Models.Project", null)
+                        .WithMany()
+                        .HasForeignKey("UserId", "ProjectId")
+                        .HasPrincipalKey("UserId", "Id")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.HasOne("LifeTracker.Api.Models.ProjectTask", null)
+                        .WithMany()
+                        .HasForeignKey("UserId", "ProjectId", "ProjectTaskId")
+                        .HasPrincipalKey("UserId", "ProjectId", "Id")
                         .OnDelete(DeleteBehavior.NoAction);
                 });
 

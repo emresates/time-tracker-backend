@@ -24,6 +24,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<PlannerSeries> PlannerSeries => Set<PlannerSeries>();
     public DbSet<PlannerOccurrence> PlannerOccurrences => Set<PlannerOccurrence>();
     public DbSet<DayTemplate> DayTemplates => Set<DayTemplate>();
+    public DbSet<PomodoroSession> PomodoroSessions => Set<PomodoroSession>();
     public DbSet<SyncChange> SyncChanges => Set<SyncChange>();
     public DbSet<MutationReceipt> MutationReceipts => Set<MutationReceipt>();
     public DbSet<AccountThrottleEntry> AccountThrottles => Set<AccountThrottleEntry>();
@@ -172,6 +173,26 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         templates.HasIndex(x => new { x.UserId, x.Name });
         templates.Property(x => x.Name).HasMaxLength(60);
         templates.OwnsMany(x => x.Blocks, b => b.ToJson());
+
+        var pomodoro = Owned<PomodoroSession>(model);
+        pomodoro.Property(x => x.Description).HasMaxLength(4000);
+        pomodoro.HasIndex(x => new { x.UserId, x.StartedAt });
+        pomodoro.ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_PomodoroSessions_Interval",
+                "\"EndedAt\" > \"StartedAt\" AND \"EndedAt\" - \"StartedAt\" <= interval '7 days' AND \"FocusSeconds\" BETWEEN 0 AND 604800 AND \"BreakSeconds\" BETWEEN 0 AND 604800 " +
+                "AND \"FocusSeconds\" + \"BreakSeconds\" <= extract(epoch from (\"EndedAt\" - \"StartedAt\")) + 60");
+            t.HasCheckConstraint("CK_PomodoroSessions_Rounds",
+                "\"CompletedRounds\" BETWEEN 0 AND 1000 AND \"InterruptedRounds\" BETWEEN 0 AND 1000");
+            t.HasCheckConstraint("CK_PomodoroSessions_Settings",
+                "\"FocusMinutes\" BETWEEN 1 AND 180 AND \"ShortBreakMinutes\" BETWEEN 1 AND 60 AND \"LongBreakMinutes\" BETWEEN 1 AND 120");
+        });
+        pomodoro.HasOne<Category>().WithMany().HasForeignKey(x => new { x.UserId, x.CategoryId })
+            .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+        pomodoro.HasOne<Project>().WithMany().HasForeignKey(x => new { x.UserId, x.ProjectId })
+            .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+        pomodoro.HasOne<ProjectTask>().WithMany().HasForeignKey(x => new { x.UserId, x.ProjectId, x.ProjectTaskId })
+            .HasPrincipalKey(x => new { x.UserId, x.ProjectId, x.Id }).OnDelete(DeleteBehavior.NoAction);
 
         model.Entity<SyncChange>(e =>
         {

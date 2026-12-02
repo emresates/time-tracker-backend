@@ -1,12 +1,12 @@
 # LifeTracker API
 
-LifeTracker mobil uygulamasının zaman takibi, proje yönetimi ve cihazlar arası senkronizasyon API'si. Bu sürümde hesaplar, kategoriler, projeler, görevler, kronometre ve süre kayıtları çalışır. Uygulanan kapsam ve geliştirme sırası [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md) dosyasında yer alır.
+LifeTracker mobil uygulamasının zaman takibi, proje yönetimi ve cihazlar arası senkronizasyon API'si. Bu sürümde hesaplar, kategoriler, projeler, görevler, kronometre, süre kayıtları, planlayıcı, pomodoro oturumları ve analiz raporu çalışır. Uygulanan kapsam ve geliştirme sırası [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md) dosyasında yer alır.
 
 ## Mimari
 
 `src/LifeTracker.Api`, ASP.NET Core 10 üzerinde çalışan tek üretim projesidir. Controller'lar HTTP sözleşmesini, servisler iş kurallarını, EF Core/Npgsql ise PostgreSQL erişimini yönetir. İstek ve yanıtlar DTO kullanır. İş kuralları deterministiktir. Test projeleri xUnit, ASP.NET Core TestServer ve PostgreSQL Testcontainers kullanır.
 
-İlk migration `Users`, `UserSettings`, `Sessions`, `RefreshTokens`, `AccountTokens`, `Categories`, `Projects`, `Tasks`, `TimeEntries`, `Timers`, `TimerSegments`, `SyncChanges` ve `MutationReceipts` tablolarını oluşturur. `PlannerSync` migration'ı `PlannerItems`, `PlannerSeries` ve `PlannerOccurrences` tablolarını, `DayTemplates` migration'ı `DayTemplates` tablosunu ekler. `SecurityHardening` migration'ı metin kolonlarına istek sınırlarıyla aynı uzunluk sınırlarını koyar (önceden sync ile yazılmış daha uzun değerleri kırpar) ve `MutationReceipts` tablosuna saklama süresi için `CreatedAt` ekler. `MaintenanceAndOutbox` migration'ı hesap sınırı sayaçları için `AccountThrottles`, dayanıklı hesap e-postaları için `EmailOutbox` tablolarını ekler ve `SyncChanges` tablosuna sıkıştırma için `CreatedAt` ile indeksler ekler (mevcut değişiklikler migration zamanını alır). Kayıt ilişkileri kullanıcı kimliğini içerir. Hesap silme işleminde bu tablolardaki kullanıcı verileri birlikte silinir. `AccountThrottles` ve `EmailOutbox` kullanıcıya bağlı değildir; satırları süreleri dolunca bakım servisi siler. Genel başlangıç verisi eklenmez.
+İlk migration `Users`, `UserSettings`, `Sessions`, `RefreshTokens`, `AccountTokens`, `Categories`, `Projects`, `Tasks`, `TimeEntries`, `Timers`, `TimerSegments`, `SyncChanges` ve `MutationReceipts` tablolarını oluşturur. `PlannerSync` migration'ı `PlannerItems`, `PlannerSeries` ve `PlannerOccurrences` tablolarını, `DayTemplates` migration'ı `DayTemplates` tablosunu ekler. `SecurityHardening` migration'ı metin kolonlarına istek sınırlarıyla aynı uzunluk sınırlarını koyar (önceden sync ile yazılmış daha uzun değerleri kırpar) ve `MutationReceipts` tablosuna saklama süresi için `CreatedAt` ekler. `PomodoroSessionsAndAnalytics` migration'ı `PomodoroSessions` tablosunu ekler (analiz raporu yeni tablo gerektirmez). `MaintenanceAndOutbox` migration'ı hesap sınırı sayaçları için `AccountThrottles`, dayanıklı hesap e-postaları için `EmailOutbox` tablolarını ekler ve `SyncChanges` tablosuna sıkıştırma için `CreatedAt` ile indeksler ekler (mevcut değişiklikler migration zamanını alır). Kayıt ilişkileri kullanıcı kimliğini içerir. Hesap silme işleminde bu tablolardaki kullanıcı verileri birlikte silinir. `AccountThrottles` ve `EmailOutbox` kullanıcıya bağlı değildir; satırları süreleri dolunca bakım servisi siler. Genel başlangıç verisi eklenmez.
 
 ## Yerel geliştirme
 
@@ -65,6 +65,8 @@ Kaynaklar `/api/v1` altında sunulur. JWT gerektiren uçlara `Authorization: Bea
 | `/projects/{id}/summary` | GET görev ilerlemesi, kayıtlı süre ve tahmin farkı |
 | `/planner/items`, `/planner/series`, `/planner/occurrences` | GET liste (`from`, `to` gün aralığı; occurrence için `seriesId`), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
 | `/planner/templates` | GET liste (ada göre), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
+| `/pomodoro/sessions` | GET liste (`from`, `to` instant aralığı `startedAt` üzerinde), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
+| `/analytics/report` | GET rapor (`from`, `to`, `timeZone` zorunlu; `bucket`, `weekStartsOn`, `projectIds`, `categoryIds`, `tags` isteğe bağlı) |
 | `/timer` | GET active. POST start, repeat, pause, resume, stop, cancel. |
 | `/sync` | POST push. GET pull, bootstrap, status. |
 
@@ -79,6 +81,24 @@ Planlayıcı kayıtları kullanıcının yerel takvim gününe bağlıdır: `dat
 - `PlannerOccurrence`: serinin tek bir tarihine ait değişiklik (`seriesId`, `date`, `skipped`, `completed`, isteğe bağlı `startMinute`, `durationMinutes`, `title`). Seri ve tarih başına tek canlı kayıt vardır. Silinmiş bir kimlikle yeniden oluşturma kaydı daha yüksek sürümle geri getirir, böylece istemciler kimliği (seri, tarih) çiftinden türetebilir.
 - Seri silinince ona ait occurrence kayıtları da aynı transaction'da silinir ve değişiklik günlüğüne tombstone olarak yazılır. Bağlı proje ve kategori kullanıcıya ait olmalıdır.
 - `DayTemplate`: gün şablonu (`name` 1–60 karakter, `blocks` 1–50 blok: `title`, `startMinute`, `durationMinutes`, `notes`, `color`, `projectId`, `categoryId`). Bloklar tek bir jsonb kolonunda tutulur ve başlangıç saatine göre sıralı döner. Hesap başına en fazla 50 şablon vardır. Bağlı proje ve kategori kullanıcıya ait olmalıdır; arşivli olanlara izin verilir. Şablonu bir güne uygulamak istemcide olur: istemci bloklardan normal `PlannerItem` kayıtları oluşturur. Sync `entityType` değeri `DayTemplate`'tir.
+
+### Pomodoro oturumları
+
+`PomodoroSession`, kullanıcı bir pomodoroyu bitirdiğinde uygulamanın yazdığı tamamlanmış oturumdur. Odak süresinin kendisi `pomodoro` etiketli normal süre kayıtları olarak tutulur; oturum turları, mola süresini ve kullanılan ayarları saklar. REST ve sync push/pull ile yazılır ve okunur (`entityType`: `PomodoroSession`, payload REST `data` gövdesiyle aynıdır).
+
+- Alanlar: `startedAt`, `endedAt`, `focusSeconds`, `breakSeconds`, `completedRounds`, `interruptedRounds`, `focusMinutes`, `shortBreakMinutes`, `longBreakMinutes`, isteğe bağlı `projectId`, `projectTaskId`, `categoryId`, `description` (en fazla 4000 karakter).
+- Kurallar: `endedAt` `startedAt`'tan sonra, aralık en fazla 7 gün ve `endedAt` sunucu saatinden en fazla 5 dakika ileride olabilir. `focusSeconds` ve `breakSeconds` 0–604800, toplamları aralığı en fazla 60 saniye aşabilir. Turlar 0–1000, `focusMinutes` 1–180, `shortBreakMinutes` 1–60, `longBreakMinutes` 1–120. Bağlantılar süre kayıtlarıyla aynı kurallara uyar: görev projesini belirler, arşivli proje veya kategori yalnızca değişmiyorsa kabul edilir.
+- Liste `startedAt` sırasıyla döner; `from` dahil, `to` hariç instant'lardır. Sayfa boyutu varsayılan 100, en fazla 250. Silinmiş bir kimlikle yeniden oluşturma kaydı daha yüksek sürümle geri getirir.
+
+### Analiz raporu
+
+`GET /api/v1/analytics/report` kullanıcının silinmemiş süre kayıtları ve pomodoro oturumlarından salt okunur bir rapor hesaplar. Mobil uygulama aynı raporu çevrimdışı hesapladığı için tanımlar sözleşmenin parçasıdır.
+
+- Sorgu: `from`, `to` (`YYYY-MM-DD`, dahil yerel günler, `to` ≥ `from`, en fazla 1100 gün, 1970–2200), `timeZone` (IANA kimliği), `bucket` (`day`, `week`, `month`; varsayılan 31 güne kadar gün, 183 güne kadar hafta, sonrası ay), `weekStartsOn` (0 = Pazar … 6, varsayılan 1), tekrarlanabilir `projectIds`, `categoryIds`, `tags`. Aynı türdeki değerler VEYA, farklı türler VE ile birleşir; etiketler büyük/küçük harf duyarsızdır. Oturumlar yalnızca proje ve kategoriyle süzülür. Geçersiz değerler 400 `validation_error` alır.
+- Aralık R, `from` gününün yerel gece yarısından `to`+1 gününün yerel gece yarısına kadardır; önceki aralık aynı sayıda gün öncesidir. Var olmayan yerel gece yarısı (DST boşluğu) ondan sonraki ilk instant'a, iki kez yaşanan gece yarısı ilkine eşlenir.
+- Bir kaydın bir aralıktaki süresi `durationSeconds × örtüşme / (endedAt − startedAt)` ile orantılı bölünür; duraklatılmış timer kayıtlarının süresi duvar saati aralığına yayılır. Saatlik dağılım yerel saat sınırlarında ve UTC offset değişimlerinde bölünür.
+- Toplamlar yuvarlanmadan tutulur; her saniye alanı en sonda tam saniyeye (`AwayFromZero`), oranlar (`change`, `share`, `completionRate`, `shareOfTotal`, `averageRoundsPerSession`) yuvarlanmamış toplamlardan 4 ondalığa yuvarlanır. "En iyi" ve "zirve" değerleri yalnızca sıfırdan büyük süre varsa döner, yuvarlanmış değerleri karşılaştırır ve eşitlikte en erken tarih veya en küçük indeks kazanır.
+- Yanıt alanları: `from`, `to`, `timeZone`, `bucket`, `weekStartsOn`, `totals`, `trend`, `categories`, `projects`, `pomodoro`, `records` (tüm zamanlar, filtreli), `averages`, `hourly`. Ayrıntılı alan listesi `AnalyticsReport` DTO'sunda ve Swagger şemasındadır.
 
 Başarılı veri yanıtları `success`, `data`, `message` zarfını kullanır. Silme ve oturum kapatma gibi gövdesiz yanıtlar 204 döner. Hatalar Problem Details içinde `status`, `title`, `detail`, `errorCode`, `traceId` ve `errors` alanlarını kullanır.
 
@@ -108,7 +128,7 @@ Kötüye kullanım sınırları:
 - IP başına `auth` politikası dakikada 30 istek. IPv6 adresleri /64 ön ekine göre gruplanır.
 - E-posta adresi başına (IP'den bağımsız): register, request-verification ve forgot-password için ayrı ayrı 15 dakikada 10 istek. 15 dakika içinde 10 başarısız giriş adresi 15 dakika kilitler, başarılı giriş sayacı sıfırlar. Sınır hesabın var olup olmadığına bakmadan uygulanır ve her durumda aynı 429 `rate_limited` yanıtı döner. Sayaçlar PostgreSQL'deki `AccountThrottles` tablosunda (işlem, normalize e-postanın SHA-256 özeti) anahtarıyla tutulur; e-posta adresi saklanmaz. Her güncelleme tek bir atomik UPSERT ifadesidir, bu yüzden sayaçlar yeniden başlatmadan etkilenmez ve tüm instance'lar arasında paylaşılır. Süresi dolan satırları bakım servisi siler.
 - Kimliği doğrulanmış her kullanıcı için tüm uçlarda dakikada 300 istek; sync uçlarında ayrıca dakikada 60 istek.
-- Hesap başına canlı kayıt sınırları: 500 kategori, 2.000 proje, 20.000 görev, 200.000 süre kaydı, 50.000 planlayıcı bloğu, 5.000 seri, 100.000 occurrence değişikliği, 50 gün şablonu. Sınırdaki oluşturma REST'te 400, sync'te mutation sonucu olarak `quota_exceeded` döner.
+- Hesap başına canlı kayıt sınırları: 500 kategori, 2.000 proje, 20.000 görev, 200.000 süre kaydı, 50.000 planlayıcı bloğu, 5.000 seri, 100.000 occurrence değişikliği, 50 gün şablonu, 50.000 pomodoro oturumu. Sınırdaki oluşturma REST'te 400, sync'te mutation sonucu olarak `quota_exceeded` döner.
 - Liste uçlarında `pageNumber` en fazla 10.000'dir.
 
 Tüm yanıtlar `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` ve `Referrer-Policy: no-referrer` taşır; `/auth` ve `/users` yanıtları ayrıca `Cache-Control: no-store` ile döner.
@@ -167,7 +187,7 @@ Değişiklik günlüğü (`SyncChanges`) sıkıştırılır: 30 günden eski bir
 }
 ```
 
-Push türleri `Category`, `Project`, `ProjectTask` ve `TimeEntry`. `TimerSession` pull üzerinden güncellenir. Batches en fazla 50 mutation içerir ve sırasıyla uygulanır. `data` dizisinde her değişiklik için `mutationId`, `applied`, `data`, `errorCode` ve `detail` bulunur. Kısmi başarı mümkündür. Başarılı mutation aynı kimlik ve gövdeyle güvenli biçimde tekrarlanabilir. Çakışma çözümünde son sürümü çekip kullanıcının değişikliğini yeni mutation kimliğiyle gönder. Create sürümü sıfırdır ve Delete payload almaz. Cihaz saati conflict sırası veya sunucu cursor'u belirlemez. Payload'lar REST gövdeleriyle aynı alan kurallarıyla (zorunlu alanlar, uzunluk ve aralık sınırları, iç içe `activity` ve `blocks`) doğrulanır; geçersiz mutation `validation_error`, beklenmeyen bir sunucu hatası ise `internal_error` sonucu alır ve geri alınır, batch'in kalanı uygulanmaya devam eder. Mutation makbuzları 30 gün saklanır; daha eski bir mutation'ın tekrarı kayıtlı sonucu değil çakışma hatası alır. Değişiklik günlüğü yukarıda anlatıldığı gibi sıkıştırılır, tamamen temizlenmez.
+Push türleri `Category`, `Project`, `ProjectTask`, `TimeEntry`, `PlannerItem`, `PlannerSeries`, `PlannerOccurrence`, `DayTemplate` ve `PomodoroSession`. `TimerSession` pull üzerinden güncellenir. Batches en fazla 50 mutation içerir ve sırasıyla uygulanır. `data` dizisinde her değişiklik için `mutationId`, `applied`, `data`, `errorCode` ve `detail` bulunur. Kısmi başarı mümkündür. Başarılı mutation aynı kimlik ve gövdeyle güvenli biçimde tekrarlanabilir. Çakışma çözümünde son sürümü çekip kullanıcının değişikliğini yeni mutation kimliğiyle gönder. Create sürümü sıfırdır ve Delete payload almaz. Cihaz saati conflict sırası veya sunucu cursor'u belirlemez. Payload'lar REST gövdeleriyle aynı alan kurallarıyla (zorunlu alanlar, uzunluk ve aralık sınırları, iç içe `activity` ve `blocks`) doğrulanır; geçersiz mutation `validation_error`, beklenmeyen bir sunucu hatası ise `internal_error` sonucu alır ve geri alınır, batch'in kalanı uygulanmaya devam eder. Mutation makbuzları 30 gün saklanır; daha eski bir mutation'ın tekrarı kayıtlı sonucu değil çakışma hatası alır. Değişiklik günlüğü yukarıda anlatıldığı gibi sıkıştırılır, tamamen temizlenmez.
 
 ### Bakım servisi
 

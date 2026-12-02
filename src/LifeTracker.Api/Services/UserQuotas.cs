@@ -15,6 +15,7 @@ public static class UserQuotas
     public const int PlannerItems = 50_000;
     public const int PlannerSeries = 5_000;
     public const int PlannerOccurrences = 100_000;
+    public const int PomodoroSessions = 50_000;
 
     public static (int Limit, string Label) For<T>() where T : IUserRecord => typeof(T).Name switch
     {
@@ -25,6 +26,7 @@ public static class UserQuotas
         nameof(PlannerItem) => (PlannerItems, "planner items"),
         nameof(Models.PlannerSeries) => (PlannerSeries, "planner series"),
         nameof(PlannerOccurrence) => (PlannerOccurrences, "planner occurrence changes"),
+        nameof(PomodoroSession) => (PomodoroSessions, "pomodoro sessions"),
         _ => throw new InvalidOperationException($"No quota is defined for {typeof(T).Name}.")
     };
 }

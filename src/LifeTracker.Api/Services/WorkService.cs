@@ -234,6 +234,9 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
             case nameof(DayTemplate):
                 row = await ExistingAsync<DayTemplate>(user, id, version, ct);
                 break;
+            case nameof(PomodoroSession):
+                row = await ExistingAsync<PomodoroSession>(user, id, version, ct);
+                break;
             default:
                 throw ApiException.Invalid("Unsupported entity type.");
         }

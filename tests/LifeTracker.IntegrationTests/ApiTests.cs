@@ -367,6 +367,166 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
     }
 
     [Fact]
+    public async Task PomodoroSessionsSyncValidateReviveAndStayPrivate()
+    {
+        using var owner = fixture.App.CreateClient();
+        using var other = fixture.App.CreateClient();
+        var device = Guid.NewGuid();
+        await LoginNewAsync(owner, device);
+        await LoginNewAsync(other, Guid.NewGuid());
+        var start = await ReadAsync<SyncStatus>(await owner.GetAsync("api/v1/sync/status"));
+        SyncMutation Mutation(Guid id, MutationOperation operation, long version, object? payload) =>
+            new(Guid.NewGuid(), "PomodoroSession", id, operation, version,
+                payload is null ? null : JsonSerializer.SerializeToElement(payload, Json), null, device);
+
+        var project = await PostAsync<ProjectView>(owner, "projects", new CreateResource<ProjectInput>(null, new("Odak")));
+        var task = await PostAsync<TaskView>(owner, "tasks", new CreateResource<TaskInput>(null, new("Okuma", project.Id)));
+        var now = fixture.Clock.GetUtcNow();
+        var id = Guid.NewGuid();
+        var session = new PomodoroSessionInput(now.AddMinutes(-60), now.AddMinutes(-5), 3000, 300, 2, 1, 25, 5, 15,
+            ProjectTaskId: task.Id, Description: "Kitap");
+        var created = Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Create, 0, session)));
+        Assert.True(created.Applied, created.Detail);
+        var view = created.Data!.Value.Deserialize<PomodoroSessionView>(Json)!;
+        Assert.Equal(project.Id, view.Data.ProjectId); // a task implies its project
+        Assert.Equal(1, view.Version);
+        Assert.Equal(3000, created.Data!.Value.GetProperty("data").GetProperty("focusSeconds").GetInt64());
+        Assert.Equal("duplicate_resource", Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Create, 0, session))).ErrorCode);
+
+        // Field rules: end after start, at most 7 days, not in the future, focus + break within the span, round and setting ranges.
+        var invalid = await PushAsync(owner,
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, session with { EndedAt = session.StartedAt.AddMinutes(-1) }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, session with { StartedAt = now.AddDays(-8) }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, session with { EndedAt = now.AddMinutes(10) }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, session with { CompletedRounds = 1001 }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, session with { InterruptedRounds = -1 }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, session with { FocusSeconds = 3000, BreakSeconds = 361 }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, session with { FocusMinutes = 0 }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, session with { LongBreakMinutes = 121 }));
+        Assert.All(invalid, x => Assert.Equal("validation_error", x.ErrorCode));
+        var restInvalid = await owner.PostAsJsonAsync("api/v1/pomodoro/sessions",
+            new CreateResource<PomodoroSessionInput>(null, session with { EndedAt = session.StartedAt }), Json);
+        Assert.Equal(HttpStatusCode.BadRequest, restInvalid.StatusCode);
+        var missingProject = await PushAsync(owner, Mutation(Guid.NewGuid(), MutationOperation.Create, 0,
+            session with { ProjectTaskId = null, ProjectId = Guid.NewGuid() }));
+        Assert.Equal("not_found", Assert.Single(missingProject).ErrorCode);
+
+        // REST reads what sync wrote, filters on StartedAt, updates are versioned, other accounts cannot see it.
+        Assert.Equal(id, (await ReadAsync<PomodoroSessionView>(await owner.GetAsync($"api/v1/pomodoro/sessions/{id}"))).Id);
+        var from = Uri.EscapeDataString(now.AddHours(-2).ToString("O"));
+        var to = Uri.EscapeDataString(now.ToString("O"));
+        Assert.Equal(id, Assert.Single((await ReadAsync<Page<PomodoroSessionView>>(
+            await owner.GetAsync($"api/v1/pomodoro/sessions?from={from}&to={to}"))).Items).Id);
+        Assert.Empty((await ReadAsync<Page<PomodoroSessionView>>(
+            await owner.GetAsync($"api/v1/pomodoro/sessions?to={Uri.EscapeDataString(now.AddHours(-2).ToString("O"))}"))).Items);
+        Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"api/v1/pomodoro/sessions/{id}")).StatusCode);
+        Assert.Empty((await ReadAsync<Page<PomodoroSessionView>>(await other.GetAsync("api/v1/pomodoro/sessions"))).Items);
+        var updated = await owner.PutAsJsonAsync($"api/v1/pomodoro/sessions/{id}",
+            new UpdateResource<PomodoroSessionInput>(1, session with { CompletedRounds = 3 }), Json);
+        Assert.Equal(3, (await ReadAsync<PomodoroSessionView>(updated)).Data.CompletedRounds);
+        Assert.Equal("version_conflict", Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Update, 1, session))).ErrorCode);
+
+        // Deleting and re-creating the same id revives the row with a higher version.
+        Assert.True(Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Delete, 2, null))).Applied);
+        Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync($"api/v1/pomodoro/sessions/{id}")).StatusCode);
+        var revived = Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Create, 0, session with { InterruptedRounds = 0 })));
+        Assert.True(revived.Applied, revived.Detail);
+        Assert.Equal(4, revived.Data!.Value.GetProperty("version").GetInt64());
+
+        var feed = await ReadAsync<SyncPage>(await owner.GetAsync($"api/v1/sync/pull?after={start.LatestCursor}&pageSize=250"));
+        var changes = feed.Items.Where(x => x.EntityId == id).OrderBy(x => x.Cursor).ToArray();
+        Assert.Equal([false, false, true, false], changes.Select(x => x.Deleted));
+        Assert.All(changes, x => Assert.Equal("PomodoroSession", x.EntityType));
+        Assert.Equal(0, changes[^1].Payload.GetProperty("data").GetProperty("interruptedRounds").GetInt32());
+
+        var deletion = await owner.DeleteAsync($"api/v1/pomodoro/sessions/{id}?version=4");
+        Assert.Equal(HttpStatusCode.NoContent, deletion.StatusCode);
+        Assert.Empty((await ReadAsync<Page<PomodoroSessionView>>(await owner.GetAsync("api/v1/pomodoro/sessions"))).Items);
+    }
+
+    [Fact]
+    public async Task AnalyticsReportComputesPerUserAndValidatesTheQuery()
+    {
+        using var owner = fixture.App.CreateClient();
+        using var other = fixture.App.CreateClient();
+        await LoginNewAsync(owner, Guid.NewGuid());
+        await LoginNewAsync(other, Guid.NewGuid());
+        var today = DateOnly.FromDateTime(fixture.Clock.GetUtcNow().UtcDateTime);
+        var day = today.AddDays(-3);
+        DateTimeOffset At(DateOnly date, int hour, int minute = 0) => new(date.ToDateTime(new TimeOnly(hour, minute)), TimeSpan.Zero);
+
+        var project = await PostAsync<ProjectView>(owner, "projects", new CreateResource<ProjectInput>(null, new("Analiz")));
+        await PostAsync<TimeEntryView>(owner, "time-entries", new CreateResource<TimeEntryInput>(null,
+            new(At(day, 9), At(day, 10), new(ProjectId: project.Id, Tags: ["Pomodoro"]))));
+        await PostAsync<TimeEntryView>(owner, "time-entries", new CreateResource<TimeEntryInput>(null,
+            new(At(day.AddDays(1), 10), At(day.AddDays(1), 10, 30), new())));
+        await PostAsync<PomodoroSessionView>(owner, "pomodoro/sessions", new CreateResource<PomodoroSessionInput>(null,
+            new(At(day, 9), At(day, 10), 3000, 600, 2, 0, 25, 5, 15, ProjectId: project.Id)));
+        await PostAsync<TimeEntryView>(other, "time-entries", new CreateResource<TimeEntryInput>(null,
+            new(At(day, 12), At(day, 14), new(Tags: ["pomodoro"]))));
+        await PostAsync<PomodoroSessionView>(other, "pomodoro/sessions", new CreateResource<PomodoroSessionInput>(null,
+            new(At(day, 12), At(day, 13), 1500, 300, 1, 0, 25, 5, 15)));
+
+        var query = $"api/v1/analytics/report?from={day.AddDays(-1):yyyy-MM-dd}&to={day.AddDays(1):yyyy-MM-dd}&timeZone=UTC";
+        var report = await ReadAsync<AnalyticsReport>(await owner.GetAsync(query));
+        Assert.Equal(5400, report.Totals.Seconds);
+        Assert.Equal(2, report.Totals.Entries);
+        Assert.Equal(2, report.Totals.ActiveDays);
+        Assert.Equal("day", report.Bucket);
+        Assert.Equal([0L, 3600L, 1800L], report.Trend.Select(x => x.Seconds));
+        Assert.Equal(1, report.Pomodoro.Sessions);
+        Assert.Equal(3600, report.Pomodoro.FocusSeconds);
+        Assert.Equal(600, report.Pomodoro.BreakSeconds);
+        Assert.Equal(1, report.Pomodoro.CompletionRate);
+        Assert.Equal(2, report.Records.TotalEntries);
+        Assert.Equal(5400, report.Records.TotalSeconds);
+        Assert.Equal(9, report.Hourly.PeakHour);
+        Assert.Equal([project.Id, null], report.Projects.Select(x => x.Id));
+        Assert.Equal(570, report.Averages.AverageStartMinute); // (09:00 + 10:00) / 2
+
+        var otherReport = await ReadAsync<AnalyticsReport>(await other.GetAsync(query));
+        Assert.Equal(7200, otherReport.Totals.Seconds);
+        Assert.Equal(1, otherReport.Pomodoro.Sessions);
+        Assert.Equal(1, otherReport.Records.TotalEntries);
+        var filtered = await ReadAsync<AnalyticsReport>(await owner.GetAsync($"{query}&projectIds={project.Id}&tags=pomodoro&bucket=week&weekStartsOn=0"));
+        Assert.Equal(3600, filtered.Totals.Seconds);
+        Assert.Equal("week", filtered.Bucket);
+        Assert.Equal(0, filtered.WeekStartsOn);
+        Assert.Equal(1, filtered.Pomodoro.Sessions);
+
+        // The wire format uses camelCase names and yyyy-MM-dd dates inside the usual envelope.
+        using (var response = await owner.GetAsync(query))
+        using (var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
+        {
+            var data = document.RootElement.GetProperty("data");
+            Assert.True(document.RootElement.GetProperty("success").GetBoolean());
+            Assert.Equal(day.AddDays(-1).ToString("yyyy-MM-dd"), data.GetProperty("from").GetString());
+            Assert.Equal(7, data.GetProperty("hourly").GetProperty("matrix").GetArrayLength());
+            Assert.Equal(24, data.GetProperty("pomodoro").GetProperty("byHour").GetArrayLength());
+            Assert.Equal(JsonValueKind.Null, data.GetProperty("totals").GetProperty("change").ValueKind);
+            Assert.Equal(day.ToString("yyyy-MM-dd"), data.GetProperty("records").GetProperty("bestDay").GetProperty("date").GetString());
+        }
+
+        foreach (var invalid in new[]
+        {
+            $"api/v1/analytics/report?from={day:yyyy-MM-dd}&to={day:yyyy-MM-dd}&timeZone=Mars%2FOlympus",
+            $"api/v1/analytics/report?from={day:yyyy-MM-dd}&to={day:yyyy-MM-dd}",
+            $"api/v1/analytics/report?from={day:yyyy-MM-dd}&to={day.AddDays(-1):yyyy-MM-dd}&timeZone=UTC",
+            $"api/v1/analytics/report?from={day.AddDays(-1100):yyyy-MM-dd}&to={day:yyyy-MM-dd}&timeZone=UTC",
+            $"api/v1/analytics/report?from={day:yyyy-MM-dd}&to={day:yyyy-MM-dd}&timeZone=UTC&bucket=year",
+            $"api/v1/analytics/report?from={day:yyyy-MM-dd}&to={day:yyyy-MM-dd}&timeZone=UTC&weekStartsOn=7",
+            $"api/v1/analytics/report?from=not-a-date&to={day:yyyy-MM-dd}&timeZone=UTC",
+        })
+        {
+            using var response = await owner.GetAsync(invalid);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Contains("validation_error", await response.Content.ReadAsStringAsync());
+        }
+        using var anonymous = fixture.App.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync(query)).StatusCode);
+    }
+
+    [Fact]
     public async Task DayTemplatesSyncValidateAndStayPrivate()
     {
         using var owner = fixture.App.CreateClient();
