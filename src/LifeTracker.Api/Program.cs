@@ -172,8 +172,17 @@ app.MapControllers();
 app.MapAppLinks(config);
 app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
 app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
-await app.RunAsync();
 
+var port = Environment.GetEnvironmentVariable("PORT");
+
+if (!string.IsNullOrWhiteSpace(port))
+{
+    app.Run($"http://0.0.0.0:{port}");
+}
+else
+{
+    app.Run();
+}
 public partial class Program;
 
 internal sealed class DatabaseHealth(IServiceScopeFactory scopes) : IHealthCheck
