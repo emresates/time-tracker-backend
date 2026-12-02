@@ -1106,6 +1106,209 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
         Assert.True(await db.MutationReceipts.AnyAsync(x => x.MutationId == recent.MutationId));
     }
 
+    [Fact]
+    public async Task TimeEntryDurationsSupportSplitAndMergeThroughRestAndSync()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        var device = Guid.NewGuid();
+        await LoginNewAsync(client, device);
+        var now = fixture.Clock.GetUtcNow();
+
+        // Manual entries: an explicit duration must fit inside the interval; omitted keeps the whole span.
+        var merged = await PostAsync<TimeEntryView>(client, "time-entries", new CreateResource<TimeEntryInput>(null,
+            new(now.AddMinutes(-60), now.AddMinutes(-30), new(), 600)));
+        Assert.Equal(600, merged.DurationSeconds);
+        Assert.Equal(TimeEntrySource.Manual, merged.Source);
+        var plain = await PostAsync<TimeEntryView>(client, "time-entries", new CreateResource<TimeEntryInput>(null,
+            new(now.AddMinutes(-20), now.AddMinutes(-10), new())));
+        Assert.Equal(600, plain.DurationSeconds);
+        var longer = await client.PostAsJsonAsync("api/v1/time-entries", new CreateResource<TimeEntryInput>(null,
+            new(now.AddMinutes(-20), now.AddMinutes(-10), new(), 601)), Json);
+        Assert.Equal("validation_error", await ErrorCodeAsync(longer, HttpStatusCode.BadRequest));
+        var zero = await client.PutAsJsonAsync($"api/v1/time-entries/{merged.Id}", new UpdateResource<TimeEntryInput>(
+            merged.Version, new(merged.StartedAt, merged.EndedAt, new(), 0)), Json);
+        Assert.Equal("validation_error", await ErrorCodeAsync(zero, HttpStatusCode.BadRequest));
+        var shortened = await ReadAsync<TimeEntryView>(await client.PutAsJsonAsync($"api/v1/time-entries/{merged.Id}",
+            new UpdateResource<TimeEntryInput>(merged.Version, new(merged.StartedAt, merged.EndedAt, new(), 900)), Json));
+        Assert.Equal(900, shortened.DurationSeconds);
+
+        // A timer entry spanning 120 s with 90 s tracked (30 s paused).
+        async Task<TimeEntryView> TimerEntryAsync()
+        {
+            var timer = await PostAsync<TimerView>(client, "timer/start", new TimerStart(Guid.NewGuid(), Guid.NewGuid(), new()));
+            fixture.Clock.Advance(60);
+            var paused = await PostAsync<TimerView>(client, "timer/pause", new TimerCommand(timer.Id, Guid.NewGuid(), timer.Version));
+            fixture.Clock.Advance(30);
+            var resumed = await PostAsync<TimerView>(client, "timer/resume", new TimerCommand(timer.Id, Guid.NewGuid(), paused.Version));
+            fixture.Clock.Advance(30);
+            var stopped = await PostAsync<TimerView>(client, "timer/stop", new TimerCommand(timer.Id, Guid.NewGuid(), resumed.Version));
+            var entry = await ReadAsync<TimeEntryView>(await client.GetAsync($"api/v1/time-entries/{stopped.TimeEntryId}"));
+            Assert.Equal(90, entry.DurationSeconds);
+            Assert.Equal(120, (entry.EndedAt - entry.StartedAt).TotalSeconds);
+            return entry;
+        }
+        Task<HttpResponseMessage> Put(TimeEntryView entry, DateTimeOffset start, DateTimeOffset end, long? duration) =>
+            client.PutAsJsonAsync($"api/v1/time-entries/{entry.Id}",
+                new UpdateResource<TimeEntryInput>(entry.Version, new(start, end, entry.Activity, duration)), Json);
+
+        var timed = await TimerEntryAsync();
+        var extended = await Put(timed, timed.StartedAt.AddSeconds(-1), timed.EndedAt, null);
+        Assert.Equal("validation_error", await ErrorCodeAsync(extended, HttpStatusCode.BadRequest));
+        var later = await Put(timed, timed.StartedAt.AddSeconds(10), timed.EndedAt.AddSeconds(1), null);
+        Assert.Equal("validation_error", await ErrorCodeAsync(later, HttpStatusCode.BadRequest));
+        var grown = await Put(timed, timed.StartedAt, timed.EndedAt, 91);
+        Assert.Equal("validation_error", await ErrorCodeAsync(grown, HttpStatusCode.BadRequest));
+        var relabelled = await ReadAsync<TimeEntryView>(await Put(timed, timed.StartedAt, timed.EndedAt, 90));
+        Assert.Equal(90, relabelled.DurationSeconds);
+
+        // Narrowing to the first 60 s keeps 90 * 60 / 120 = 45 s by default.
+        var half = await ReadAsync<TimeEntryView>(await Put(relabelled, relabelled.StartedAt, relabelled.StartedAt.AddSeconds(60), null));
+        Assert.Equal(45, half.DurationSeconds);
+        Assert.Equal(TimeEntrySource.Timer, half.Source);
+        var beyond = await Put(half, half.StartedAt, half.StartedAt.AddSeconds(50), 46);
+        Assert.Equal("validation_error", await ErrorCodeAsync(beyond, HttpStatusCode.BadRequest));
+        var reextended = await Put(half, half.StartedAt, half.StartedAt.AddSeconds(61), null);
+        Assert.Equal("validation_error", await ErrorCodeAsync(reextended, HttpStatusCode.BadRequest));
+        var explicitPart = await ReadAsync<TimeEntryView>(await Put(half, half.StartedAt, half.StartedAt.AddSeconds(40), 40));
+        Assert.Equal(40, explicitPart.DurationSeconds);
+
+        // The same rules through sync push.
+        var synced = await TimerEntryAsync();
+        SyncMutation Mutation(Guid id, long version, TimeEntryInput input) => new(Guid.NewGuid(), "TimeEntry", id,
+            version == 0 ? MutationOperation.Create : MutationOperation.Update, version,
+            JsonSerializer.SerializeToElement(input, Json), null, device);
+        now = fixture.Clock.GetUtcNow();
+        var results = await PushAsync(client,
+            Mutation(Guid.NewGuid(), 0, new(now.AddMinutes(-5), now, new(), 120)),
+            Mutation(Guid.NewGuid(), 0, new(now.AddMinutes(-5), now, new(), 301)),
+            Mutation(Guid.NewGuid(), 0, new(now.AddMinutes(-5), now, new(), 0)),
+            Mutation(synced.Id, synced.Version, new(synced.StartedAt.AddSeconds(-1), synced.EndedAt, synced.Activity)),
+            Mutation(synced.Id, synced.Version, new(synced.StartedAt, synced.EndedAt, synced.Activity, 91)),
+            Mutation(synced.Id, synced.Version, new(synced.StartedAt.AddSeconds(60), synced.EndedAt, synced.Activity)));
+        Assert.True(results[0].Applied, results[0].Detail);
+        Assert.Equal(120, results[0].Data!.Value.GetProperty("durationSeconds").GetInt64());
+        Assert.All(results[1..5], x => Assert.Equal("validation_error", x.ErrorCode));
+        Assert.True(results[5].Applied, results[5].Detail);
+        Assert.Equal(45, results[5].Data!.Value.GetProperty("durationSeconds").GetInt64());
+        var narrowed = await PushAsync(client, Mutation(synced.Id, synced.Version + 1,
+            new(synced.StartedAt.AddSeconds(60), synced.StartedAt.AddSeconds(90), synced.Activity, 30)));
+        Assert.True(narrowed[0].Applied, narrowed[0].Detail);
+        var stored = await ReadAsync<TimeEntryView>(await client.GetAsync($"api/v1/time-entries/{synced.Id}"));
+        Assert.Equal(30, stored.DurationSeconds);
+        Assert.Equal(TimeEntrySource.Timer, stored.Source);
+    }
+
+    [Fact]
+    public async Task TimerSwitchStopsAndStartsAtTheSameInstant()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        using var other = fixture.CreateClient(NextAddress());
+        await LoginNewAsync(client, Guid.NewGuid());
+        await LoginNewAsync(other, Guid.NewGuid());
+        var start = await ReadAsync<SyncStatus>(await client.GetAsync("api/v1/sync/status"));
+        var first = await PostAsync<TimerView>(client, "timer/start",
+            new TimerStart(Guid.NewGuid(), Guid.NewGuid(), new(Description: "first")));
+        fixture.Clock.Advance(30);
+        var paused = await PostAsync<TimerView>(client, "timer/pause", new TimerCommand(first.Id, Guid.NewGuid(), first.Version));
+        fixture.Clock.Advance(20);
+
+        // Switching a paused session keeps only its tracked 30 s; the new session starts where the entry ends.
+        var request = new TimerSwitch(first.Id, paused.Version, Guid.NewGuid(), Guid.NewGuid(), new(Description: "second", Tags: ["a"]));
+        var second = await PostAsync<TimerView>(client, "timer/switch", request);
+        Assert.Equal(request.NewId, second.Id);
+        Assert.Equal(TimerStatus.Running, second.Status);
+        Assert.Equal("second", second.Activity.Description);
+        Assert.Equal(0, second.ElapsedSeconds);
+        Assert.Equal(second.StartedAt, second.RunningSince);
+        var retried = await PostAsync<TimerView>(client, "timer/switch", request);
+        Assert.Equal(JsonSerializer.Serialize(second, Json), JsonSerializer.Serialize(retried, Json));
+
+        fixture.Clock.Advance(15);
+        var active = await ReadAsync<TimerView>(await client.GetAsync("api/v1/timer/active"));
+        Assert.Equal(second.Id, active.Id);
+        Assert.Equal(15, active.ElapsedSeconds);
+        var third = await PostAsync<TimerView>(client, "timer/switch",
+            new TimerSwitch(second.Id, second.Version, Guid.NewGuid(), Guid.NewGuid(), new(Description: "third")));
+
+        Guid firstEntry, secondEntry;
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var stoppedFirst = await db.Timers.SingleAsync(x => x.Id == first.Id);
+            var stoppedSecond = await db.Timers.SingleAsync(x => x.Id == second.Id);
+            Assert.Equal(TimerStatus.Stopped, stoppedFirst.Status);
+            Assert.Equal(TimerStatus.Stopped, stoppedSecond.Status);
+            var a = await db.TimeEntries.SingleAsync(x => x.Id == stoppedFirst.TimeEntryId);
+            var b = await db.TimeEntries.SingleAsync(x => x.Id == stoppedSecond.TimeEntryId);
+            (firstEntry, secondEntry) = (a.Id, b.Id);
+            Assert.Equal(TimeEntrySource.Timer, a.Source);
+            Assert.Equal("first", a.Description);
+            Assert.Equal(30, a.DurationSeconds);
+            Assert.Equal(first.StartedAt, a.StartedAt);
+            Assert.Equal(second.StartedAt, a.EndedAt);
+            Assert.Equal(stoppedFirst.EndedAt, a.EndedAt);
+            Assert.Equal("second", b.Description);
+            Assert.Equal(15, b.DurationSeconds);
+            Assert.Equal(b.StartedAt, a.EndedAt);
+            Assert.Equal(third.StartedAt, b.EndedAt);
+            Assert.Equal(2, await db.TimeEntries.CountAsync(x => x.UserId == stoppedFirst.UserId));
+
+            // Errors: a stopped session is not active, a stale version conflicts, unknown and foreign ids are missing.
+            var notActive = await client.PostAsJsonAsync("api/v1/timer/switch",
+                new TimerSwitch(first.Id, stoppedFirst.Version, Guid.NewGuid(), Guid.NewGuid(), new()), Json);
+            Assert.Equal("invalid_timer_transition", await ErrorCodeAsync(notActive, HttpStatusCode.Conflict));
+        }
+        var stale = await client.PostAsJsonAsync("api/v1/timer/switch",
+            new TimerSwitch(third.Id, third.Version + 1, Guid.NewGuid(), Guid.NewGuid(), new()), Json);
+        Assert.Equal("version_conflict", await ErrorCodeAsync(stale, HttpStatusCode.Conflict));
+        var unknown = await client.PostAsJsonAsync("api/v1/timer/switch",
+            new TimerSwitch(Guid.NewGuid(), 1, Guid.NewGuid(), Guid.NewGuid(), new()), Json);
+        Assert.Equal("not_found", await ErrorCodeAsync(unknown, HttpStatusCode.NotFound));
+        var foreign = await other.PostAsJsonAsync("api/v1/timer/switch",
+            new TimerSwitch(third.Id, third.Version, Guid.NewGuid(), Guid.NewGuid(), new()), Json);
+        Assert.Equal("not_found", await ErrorCodeAsync(foreign, HttpStatusCode.NotFound));
+        var reused = await client.PostAsJsonAsync("api/v1/timer/switch",
+            new TimerSwitch(third.Id, third.Version, Guid.NewGuid(), second.Id, new()), Json);
+        Assert.Equal("timer_conflict", await ErrorCodeAsync(reused, HttpStatusCode.Conflict));
+
+        // An invalid activity rolls the whole switch back: the current session keeps running.
+        var foreignProject = await PostAsync<ProjectView>(other, "projects", new CreateResource<ProjectInput>(null, new("Foreign")));
+        var invalid = await client.PostAsJsonAsync("api/v1/timer/switch",
+            new TimerSwitch(third.Id, third.Version, Guid.NewGuid(), Guid.NewGuid(), new(ProjectId: foreignProject.Id)), Json);
+        Assert.Equal("not_found", await ErrorCodeAsync(invalid, HttpStatusCode.NotFound));
+        var tags = await client.PostAsJsonAsync("api/v1/timer/switch",
+            new TimerSwitch(third.Id, third.Version, Guid.NewGuid(), Guid.NewGuid(), new(Tags: [" "])), Json);
+        Assert.Equal(HttpStatusCode.BadRequest, tags.StatusCode);
+        var still = await ReadAsync<TimerView>(await client.GetAsync("api/v1/timer/active"));
+        Assert.Equal(third.Id, still.Id);
+        Assert.Equal(third.Version, still.Version);
+
+        // The feed carries what stop + start would: the stopped session, its entry and the new session.
+        var feed = await ReadAsync<SyncPage>(await client.GetAsync($"api/v1/sync/pull?after={start.LatestCursor}&pageSize=250"));
+        var latest = feed.Items.GroupBy(x => x.EntityId).ToDictionary(x => x.Key, x => x.Last());
+        Assert.Equal(5, latest.Count);
+        Assert.Equal("Stopped", latest[first.Id].Payload.GetProperty("status").GetString());
+        Assert.Equal(firstEntry, latest[first.Id].Payload.GetProperty("timeEntryId").GetGuid());
+        Assert.Equal("Stopped", latest[second.Id].Payload.GetProperty("status").GetString());
+        Assert.Equal("Running", latest[third.Id].Payload.GetProperty("status").GetString());
+        Assert.Equal("TimeEntry", latest[firstEntry].EntityType);
+        Assert.Equal(30, latest[firstEntry].Payload.GetProperty("durationSeconds").GetInt64());
+        Assert.Equal(15, latest[secondEntry].Payload.GetProperty("durationSeconds").GetInt64());
+        Assert.Equal("TimerSession", latest[third.Id].EntityType);
+        Assert.True(latest[second.Id].Cursor > latest[first.Id].Cursor);
+    }
+
+    private static async Task<string?> ErrorCodeAsync(HttpResponseMessage response, HttpStatusCode expected)
+    {
+        using (response)
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.True(response.StatusCode == expected, $"{response.StatusCode} {body}");
+            using var problem = JsonDocument.Parse(body);
+            return problem.RootElement.TryGetProperty("errorCode", out var code) ? code.GetString() : null;
+        }
+    }
+
     private static int addresses;
 
     private static IPAddress NextAddress()

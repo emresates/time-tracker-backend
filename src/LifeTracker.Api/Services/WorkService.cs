@@ -178,8 +178,7 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
         var row = await LoadAsync(user, id, version, () => new TimeEntry { Source = TimeEntrySource.Manual }, ct);
         if (row.Source != TimeEntrySource.Timer && (end == start || end - start > TimeSpan.FromDays(31)))
             throw ApiException.Invalid("Manual entries must have a positive interval of at most 31 days.");
-        if (row.Source == TimeEntrySource.Timer && (row.StartedAt != start || row.EndedAt != end))
-            throw ApiException.Invalid("Timer entry timestamps are fixed. Create a manual entry to correct its interval.");
+        var duration = EntryDuration(row, start, end, input.DurationSeconds);
 
         var activity = await ValidateActivityAsync(user, input.Activity, row.ProjectId, row.ProjectTaskId, row.CategoryId, ct);
         row.ProjectId = activity.ProjectId;
@@ -189,11 +188,52 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
         row.Tags = activity.Tags!;
         row.StartedAt = start;
         row.EndedAt = end;
-        if (row.Source != TimeEntrySource.Timer)
-            row.DurationSeconds = (end - start).Ticks / TimeSpan.TicksPerSecond;
+        row.DurationSeconds = duration;
         db.RecordChange(row, () => TimeEntryView.From(row), now);
         return TimeEntryView.From(row);
     }
+
+    /// <summary>
+    /// Tracked seconds for an entry saved with the interval [start, end]. Manual entries take the requested duration
+    /// (1..span) or the whole span. Timer entries may only be narrowed inside their recorded interval and their duration
+    /// never grows: an explicit value must fit 1..min(span, current), otherwise the current duration is scaled by the
+    /// share of the old span that remains.
+    /// </summary>
+    public static long EntryDuration(TimeEntry row, DateTimeOffset start, DateTimeOffset end, long? requested)
+    {
+        var span = Seconds(end - start);
+        if (row.Source != TimeEntrySource.Timer)
+        {
+            if (requested is { } manual && (manual < 1 || manual > span))
+                throw ApiException.Invalid($"DurationSeconds must be between 1 and the interval length ({span} seconds).");
+            return requested ?? span;
+        }
+
+        if (row.StartedAt == start && row.EndedAt == end)
+        {
+            if (requested is { } same && same != row.DurationSeconds)
+                throw ApiException.Invalid("A timer entry's duration can change only when its interval is narrowed.");
+            return row.DurationSeconds;
+        }
+        if (start < row.StartedAt || end > row.EndedAt || end <= start)
+            throw ApiException.Invalid("Timer entry timestamps are fixed. They can only be narrowed within the recorded " +
+                "interval; create a manual entry to correct its interval.");
+        if (span < 1)
+            throw ApiException.Invalid("A narrowed timer entry must span at least one second.");
+
+        var limit = Math.Min(span, row.DurationSeconds);
+        if (requested is { } narrowed)
+        {
+            if (narrowed < 1 || narrowed > limit)
+                throw ApiException.Invalid($"DurationSeconds must be between 1 and {limit} seconds for this timer entry.");
+            return narrowed;
+        }
+        var oldSpan = Seconds(row.EndedAt - row.StartedAt);
+        var scaled = oldSpan <= 0 ? row.DurationSeconds : (long)((Int128)row.DurationSeconds * span / oldSpan);
+        return Math.Min(Math.Max(1, scaled), row.DurationSeconds);
+    }
+
+    private static long Seconds(TimeSpan value) => value.Ticks / TimeSpan.TicksPerSecond;
 
     public Task<object> DeleteAsync(Guid user, string type, Guid id, long version, CancellationToken ct) =>
         WriteAsync(user, () => ApplyDeleteAsync(user, type, id, version, ct), ct);

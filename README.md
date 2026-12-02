@@ -67,7 +67,7 @@ Kaynaklar `/api/v1` altında sunulur. JWT gerektiren uçlara `Authorization: Bea
 | `/planner/templates` | GET liste (ada göre), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
 | `/pomodoro/sessions` | GET liste (`from`, `to` instant aralığı `startedAt` üzerinde), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
 | `/analytics/report` | GET rapor (`from`, `to`, `timeZone` zorunlu; `bucket`, `weekStartsOn`, `projectIds`, `categoryIds`, `tags` isteğe bağlı) |
-| `/timer` | GET active. POST start, repeat, pause, resume, stop, cancel. |
+| `/timer` | GET active. POST start, repeat, switch, pause, resume, stop, cancel. |
 | `/sync` | POST push. GET pull, bootstrap, status. |
 
 Liste sorgularında `pageNumber` ve `pageSize` kullanılır. Varsayılan sayfa boyutu 25 ve maksimum 100'dür. `search` metin arar. `descending=true` sıralamayı tersine çevirir. Kategori, proje ve görevler `sortOrder`, süre kayıtları `startedAt` ile sıralanır. Eşitlikte UUID kullanılır. `categoryId`, `projectId`, `includeArchived`, `projectStatus`, `taskStatus`, `priority`, `from` ve `until` ilgili listeye göre uygulanır.
@@ -148,7 +148,7 @@ Tüm yanıtlar `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` ve `Re
 
 ### Kronometre
 
-Start gövdesi `id` ve `mutationId` UUID'leri ile `activity` nesnesini içerir. Boş aktivite nesnesi genel zaman takibi başlatır. `repeat` gövdesi `id`, `mutationId` ve önceki `timeEntryId` alanlarını alır. Diğer komutlar `id`, `mutationId` ve `version` ister.
+Start gövdesi `id` ve `mutationId` UUID'leri ile `activity` nesnesini içerir. Boş aktivite nesnesi genel zaman takibi başlatır. `repeat` gövdesi `id`, `mutationId` ve önceki `timeEntryId` alanlarını alır. `switch` gövdesi `id` (aktif oturum), `version`, `mutationId`, `newId` ve `activity` alanlarını alır. Diğer komutlar `id`, `mutationId` ve `version` ister.
 
 ```json
 {
@@ -160,7 +160,28 @@ Start gövdesi `id` ve `mutationId` UUID'leri ile `activity` nesnesini içerir. 
 
 Start ve geçiş yanıtları `data` içinde `id`, `activity`, `status`, `startedAt`, `endedAt`, `timeEntryId`, `version`, `elapsedSeconds`, `runningSince` ve `serverTime` taşır. Ekran sayacını durum alındığında `elapsedSeconds` ile başlat ve Running durumunda geçen yerel monoton süreyi ekle. Aktif oturum bulunmadığında `data` null'dır.
 
+`POST /timer/switch` aktivite değiştirmeyi tek transaction ve tek sunucu anı (`now`) ile yapar: Running veya Paused oturum stop komutuyla aynı şekilde `now` anında durdurulur (`source: "Timer"` süre kaydı aynı biçimde oluşur, duraklatılmış süre sayılmaz) ve `newId` kimlikli yeni oturum verilen `activity` ile `startedAt = now` olarak Running başlar. Böylece önceki kaydın `endedAt` değeri yeni oturumun `startedAt` değerine eşittir ve arada boşluk kalmaz. Yanıt, start ile aynı biçimde yeni aktif oturumdur. Aktivite start ile aynı kurallarla doğrulanır; herhangi bir hata tüm geçişi geri alır ve mevcut oturum çalışmaya devam eder. Hatalar: bilinmeyen veya başka kullanıcıya ait `id` için 404 `not_found`, eski `version` için 409 `version_conflict`, aktif olmayan oturum için 409 `invalid_timer_transition`, kullanılmış `newId` için 409 `timer_conflict`. Değişiklik günlüğüne stop ve start ile aynı kayıtlar düşer: durdurulan oturum, yeni süre kaydı ve yeni oturum.
+
+```json
+{
+  "id": "71290464-9d52-4687-8748-61e25b8f3de5",
+  "version": 3,
+  "mutationId": "2b0e4a57-0f53-4c1e-9d8e-5b5d3f0f6a10",
+  "newId": "0c9d7a1e-6a0b-4f3a-8a8f-0f3c2a7e5b11",
+  "activity": { "description": "Write", "tags": ["notes"] }
+}
+```
+
 Yeniden denemede aynı mutation UUID'si ve aynı gövde gönderilmelidir. PostgreSQL bir kullanıcı için tek Running veya Paused oturuma izin verir. Duraklatma aralıkları sayılmaz. Stop, kaydı ve durum değişikliğini tek transaction içinde yazar. Aynı oturuma sonradan gönderilen stop aynı `timeEntryId` değerini döner. Kronometre geçişlerinde sunucu zamanı kullanılır. Manuel kayıtlarda çakışmaya izin verilir ve her kaydın süresi toplama dahil edilir.
+
+### Süre kayıtlarını bölme ve birleştirme
+
+`TimeEntryInput` (`startedAt`, `endedAt`, `activity`) isteğe bağlı `durationSeconds` alanını da alır; REST gövdelerinde ve `TimeEntry` sync payload'larında aynı kurallar geçerlidir. Alan gönderilmezse veya null ise davranış eskisiyle aynıdır. `span` = `floor(endedAt − startedAt)` saniyedir.
+
+- Manuel kayıtlar (yeni veya mevcut, timer olmayan): `durationSeconds` verilirse `1 ≤ d ≤ span` olmalıdır ve kayıt bu süreyi saklar; verilmezse süre `span` olur. Böylece boşluklu kayıtlar birleştirilebilir veya bölmede duraklatılmış süre dışarıda bırakılabilir. 31 gün ve "bitiş sunucu zamanını geçemez" kuralları sürer.
+- Timer kayıtları (`source: "Timer"`): aralık yalnızca daraltılabilir (`yeniBaşlangıç ≥ eskiBaşlangıç`, `yeniBitiş ≤ eskiBitiş`, `yeniBitiş > yeniBaşlangıç`, en az 1 saniye). Eski aralığın dışına taşan her değişiklik `validation_error` alır. Aralık değişmezse süre değişmez; gönderilen `durationSeconds` mevcut değere eşit olmalıdır. Daraltmada `durationSeconds` verilirse `1 ≤ d ≤ min(yeniSpan, eskiSüre)` olmalıdır; verilmezse `floor(eskiSüre × yeniSpan / eskiSpan)` (en az 1, en fazla eski süre) kullanılır. Kayıt Timer olarak kalır ve süresi hiçbir zaman artmaz.
+
+Bölme için istemci kaydı daraltır ve kalan parçayı manuel kayıt olarak (isteğe bağlı `durationSeconds` ile) oluşturur; birleştirme için bir kaydı genişletir (yalnızca manuel) ve toplam süreyi `durationSeconds` ile verir, diğerini siler.
 
 ### Cihaz senkronizasyonu
 

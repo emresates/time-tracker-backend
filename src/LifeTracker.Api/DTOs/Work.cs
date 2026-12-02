@@ -29,8 +29,13 @@ public sealed record ActivityInput(
     Guid? ProjectId = null, Guid? ProjectTaskId = null, Guid? CategoryId = null,
     [MaxLength(4000)] string? Description = null, [MaxLength(30)] string[]? Tags = null);
 
+/// <summary>
+/// DurationSeconds is the tracked time inside the interval. Null keeps the default: the whole span for manual entries and
+/// the recorded (or proportionally narrowed) duration for timer entries. It lets a client merge entries with gaps or keep
+/// paused time out of a split part.
+/// </summary>
 public sealed record TimeEntryInput(DateTimeOffset StartedAt, DateTimeOffset EndedAt,
-    [Required] ActivityInput Activity);
+    [Required] ActivityInput Activity, long? DurationSeconds = null);
 
 public sealed record CreateResource<T>(Guid? Id, [Required] T Data);
 public sealed record UpdateResource<T>([Range(1, long.MaxValue)] long Version, [Required] T Data);
@@ -70,6 +75,9 @@ public sealed record TimeEntryView(Guid Id, ActivityInput Activity, DateTimeOffs
 
 public sealed record TimerStart(Guid Id, Guid MutationId, [Required] ActivityInput Activity);
 public sealed record TimerCommand(Guid Id, Guid MutationId, [Range(1, long.MaxValue)] long Version);
+/// <summary>Stops the active session <c>Id</c> and starts <c>NewId</c> with <c>Activity</c> at the same instant.</summary>
+public sealed record TimerSwitch(Guid Id, [Range(1, long.MaxValue)] long Version, Guid MutationId, Guid NewId,
+    [Required] ActivityInput Activity);
 public sealed record TimerRepeat(Guid Id, Guid MutationId, Guid TimeEntryId);
 public sealed record TimerView(Guid Id, ActivityInput Activity, TimerStatus Status, DateTimeOffset StartedAt,
     DateTimeOffset? EndedAt, Guid? TimeEntryId, long Version, long ElapsedSeconds, DateTimeOffset? RunningSince,

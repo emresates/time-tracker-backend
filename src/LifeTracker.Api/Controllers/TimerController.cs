@@ -21,6 +21,10 @@ public sealed class TimerController(TimerService timers) : ApiControllerBase
     public async Task<ApiResponse<TimerView>> Repeat(TimerRepeat request, CancellationToken ct) =>
         ApiResponse<TimerView>.Ok(await timers.RepeatAsync(UserId, DeviceId, request, ct));
 
+    [HttpPost("switch")]
+    public async Task<ApiResponse<TimerView>> Switch(TimerSwitch request, CancellationToken ct) =>
+        ApiResponse<TimerView>.Ok(await timers.SwitchAsync(UserId, DeviceId, request, ct));
+
     [HttpPost("pause")]
     public Task<ApiResponse<TimerView>> Pause(TimerCommand request, CancellationToken ct) =>
         Transition(request, TimerStatus.Paused, ct);

@@ -37,7 +37,34 @@ public sealed class TimerService(AppDbContext db, WorkService work, TimeProvider
         ExecuteAsync(user, device, request.MutationId, "timer." + target, request,
             () => TransitionCoreAsync(user, request, target, ct), ct);
 
-    private async Task<TimerView> StartCoreAsync(Guid user, Guid id, ActivityInput input, CancellationToken ct)
+    public Task<TimerView> SwitchAsync(Guid user, Guid device, TimerSwitch request, CancellationToken ct) =>
+        ExecuteAsync(user, device, request.MutationId, "timer.switch", request,
+            () => SwitchCoreAsync(user, request, ct), ct);
+
+    /// <summary>
+    /// Stops the active session exactly like the stop command and starts the next one at the same instant, so the
+    /// stopped entry ends where the new session begins. Both happen in the caller's single transaction.
+    /// </summary>
+    private async Task<TimerView> SwitchCoreAsync(Guid user, TimerSwitch request, CancellationToken ct)
+    {
+        if (request.NewId == Guid.Empty)
+            throw ApiException.Invalid("NewId must be a non-empty UUID.");
+        var timer = await db.Timers.SingleOrDefaultAsync(x => x.UserId == user && x.Id == request.Id, ct)
+            ?? throw ApiException.Missing();
+        if (timer.Version != request.Version)
+            throw ApiException.Conflict("version_conflict", "Timer changed. Reload its current state.");
+        if (timer.Status is not (TimerStatus.Running or TimerStatus.Paused))
+            throw ApiException.Conflict("invalid_timer_transition", "Only an active timer can be switched.");
+
+        var stopped = await TransitionCoreAsync(user, new TimerCommand(request.Id, request.MutationId, request.Version),
+            TimerStatus.Stopped, ct);
+        // The start checks below query the database, which must already see the stopped session.
+        await db.SaveChangesAsync(ct);
+        return await StartCoreAsync(user, request.NewId, request.Activity, ct, stopped.EndedAt!.Value);
+    }
+
+    private async Task<TimerView> StartCoreAsync(Guid user, Guid id, ActivityInput input, CancellationToken ct,
+        DateTimeOffset? at = null)
     {
         if (id == Guid.Empty)
             throw ApiException.Invalid("Id must be a non-empty UUID.");
@@ -48,7 +75,7 @@ public sealed class TimerService(AppDbContext db, WorkService work, TimeProvider
         var activity = await work.ValidateActivityAsync(user, input, null, null, null, ct);
         // Stopping the timer creates a time entry.
         await work.EnsureQuotaAsync<TimeEntry>(user, 0, ct);
-        var now = WorkService.PostgresInstant(clock.GetUtcNow());
+        var now = at ?? WorkService.PostgresInstant(clock.GetUtcNow());
         var timer = new TimerSession
         {
             Id = id, UserId = user, ProjectId = activity.ProjectId, ProjectTaskId = activity.ProjectTaskId,
