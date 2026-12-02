@@ -48,6 +48,10 @@ public sealed class Project : IUserRecord
     public DateOnly? StartDate { get; set; }
     public DateOnly? DueDate { get; set; }
     public int SortOrder { get; set; }
+    /// <summary>Billable rate per hour in <see cref="Currency"/>; numeric(12,2).</summary>
+    public decimal? HourlyRate { get; set; }
+    /// <summary>ISO 4217 code (three uppercase letters); required when <see cref="HourlyRate"/> is set.</summary>
+    public string? Currency { get; set; }
     public long Version { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }

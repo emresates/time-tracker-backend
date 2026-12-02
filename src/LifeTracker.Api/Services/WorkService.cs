@@ -120,6 +120,7 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
     public async Task<ProjectView> ApplyProjectAsync(Guid user, Guid id, long version, ProjectInput input, CancellationToken ct)
     {
         ValidateDates(input.StartDate, input.DueDate);
+        ValidateRate(input.HourlyRate, input.Currency);
         await EnsureQuotaAsync<Project>(user, version, ct);
         var row = await LoadAsync(user, id, version, () => new Project { Name = "" }, ct);
         await ValidateCategoryAsync(user, input.CategoryId, row.CategoryId, ct);
@@ -134,6 +135,8 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
         row.StartDate = input.StartDate;
         row.DueDate = input.DueDate;
         row.SortOrder = input.SortOrder;
+        row.HourlyRate = input.HourlyRate;
+        row.Currency = input.Currency;
         db.RecordChange(row, () => ProjectView.From(row), clock.GetUtcNow());
         return ProjectView.From(row);
     }
@@ -277,6 +280,9 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
             case nameof(PomodoroSession):
                 row = await ExistingAsync<PomodoroSession>(user, id, version, ct);
                 break;
+            case nameof(Goal):
+                row = await ExistingAsync<Goal>(user, id, version, ct);
+                break;
             default:
                 throw ApiException.Invalid("Unsupported entity type.");
         }
@@ -403,6 +409,22 @@ public sealed partial class WorkService(AppDbContext db, TimeProvider clock, IVa
             var row = await rows.SingleOrDefaultAsync(x => x.Id == parentId, ct) ?? throw ApiException.Missing();
             parent = next(row);
         }
+    }
+
+    public const decimal MaxHourlyRate = 1_000_000m;
+
+    /// <summary>
+    /// HourlyRate is 0 to 1,000,000 with at most two decimals (stored as numeric(12,2)). Currency is an ISO 4217 code of
+    /// three uppercase ASCII letters and is required when a rate is set.
+    /// </summary>
+    public static void ValidateRate(decimal? rate, string? currency)
+    {
+        if (rate is { } value && (value < 0 || value > MaxHourlyRate || decimal.Round(value, 2) != value))
+            throw ApiException.Invalid("HourlyRate must be between 0 and 1000000 with at most two decimals.");
+        if (currency is not null && (currency.Length != 3 || !currency.All(char.IsAsciiLetterUpper)))
+            throw ApiException.Invalid("Currency must be an ISO 4217 code of three uppercase letters.");
+        if (rate.HasValue && currency is null)
+            throw ApiException.Invalid("Currency is required when HourlyRate is set.");
     }
 
     private static void ValidateDates(DateOnly? start, DateOnly? due)

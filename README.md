@@ -1,12 +1,12 @@
 # LifeTracker API
 
-LifeTracker mobil uygulamasının zaman takibi, proje yönetimi ve cihazlar arası senkronizasyon API'si. Bu sürümde hesaplar, kategoriler, projeler, görevler, kronometre, süre kayıtları, planlayıcı, pomodoro oturumları ve analiz raporu çalışır. Uygulanan kapsam ve geliştirme sırası [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md) dosyasında yer alır.
+LifeTracker mobil uygulamasının zaman takibi, proje yönetimi ve cihazlar arası senkronizasyon API'si. Bu sürümde hesaplar, kategoriler, projeler (saatlik ücretle), görevler, kronometre, süre kayıtları, planlayıcı, pomodoro oturumları, hedefler, premium abonelik (RevenueCat) ve analiz raporu çalışır. Uygulanan kapsam ve geliştirme sırası [DEVELOPMENT_PROGRESS.md](DEVELOPMENT_PROGRESS.md) dosyasında yer alır.
 
 ## Mimari
 
 `src/LifeTracker.Api`, ASP.NET Core 10 üzerinde çalışan tek üretim projesidir. Controller'lar HTTP sözleşmesini, servisler iş kurallarını, EF Core/Npgsql ise PostgreSQL erişimini yönetir. İstek ve yanıtlar DTO kullanır. İş kuralları deterministiktir. Test projeleri xUnit, ASP.NET Core TestServer ve PostgreSQL Testcontainers kullanır.
 
-İlk migration `Users`, `UserSettings`, `Sessions`, `RefreshTokens`, `AccountTokens`, `Categories`, `Projects`, `Tasks`, `TimeEntries`, `Timers`, `TimerSegments`, `SyncChanges` ve `MutationReceipts` tablolarını oluşturur. `PlannerSync` migration'ı `PlannerItems`, `PlannerSeries` ve `PlannerOccurrences` tablolarını, `DayTemplates` migration'ı `DayTemplates` tablosunu ekler. `SecurityHardening` migration'ı metin kolonlarına istek sınırlarıyla aynı uzunluk sınırlarını koyar (önceden sync ile yazılmış daha uzun değerleri kırpar) ve `MutationReceipts` tablosuna saklama süresi için `CreatedAt` ekler. `PomodoroSessionsAndAnalytics` migration'ı `PomodoroSessions` tablosunu ekler (analiz raporu yeni tablo gerektirmez). `MaintenanceAndOutbox` migration'ı hesap sınırı sayaçları için `AccountThrottles`, dayanıklı hesap e-postaları için `EmailOutbox` tablolarını ekler ve `SyncChanges` tablosuna sıkıştırma için `CreatedAt` ile indeksler ekler (mevcut değişiklikler migration zamanını alır). Kayıt ilişkileri kullanıcı kimliğini içerir. Hesap silme işleminde bu tablolardaki kullanıcı verileri birlikte silinir. `AccountThrottles` ve `EmailOutbox` kullanıcıya bağlı değildir; satırları süreleri dolunca bakım servisi siler. Genel başlangıç verisi eklenmez.
+İlk migration `Users`, `UserSettings`, `Sessions`, `RefreshTokens`, `AccountTokens`, `Categories`, `Projects`, `Tasks`, `TimeEntries`, `Timers`, `TimerSegments`, `SyncChanges` ve `MutationReceipts` tablolarını oluşturur. `PlannerSync` migration'ı `PlannerItems`, `PlannerSeries` ve `PlannerOccurrences` tablolarını, `DayTemplates` migration'ı `DayTemplates` tablosunu ekler. `SecurityHardening` migration'ı metin kolonlarına istek sınırlarıyla aynı uzunluk sınırlarını koyar (önceden sync ile yazılmış daha uzun değerleri kırpar) ve `MutationReceipts` tablosuna saklama süresi için `CreatedAt` ekler. `PomodoroSessionsAndAnalytics` migration'ı `PomodoroSessions` tablosunu ekler (analiz raporu yeni tablo gerektirmez). `PremiumGoalsAndProjectRates` migration'ı `Users` tablosuna premium alanlarını (`PremiumExpiresAt`, `PremiumProductId`, `PremiumWillRenew`, `PremiumEventAt`), `Projects` tablosuna `HourlyRate` (numeric(12,2)) ve `Currency` (char(3)) kolonlarını ekler, `Goals` ve işlenmiş webhook olayları için `RevenueCatEvents` tablolarını oluşturur; mevcut satırlar boş (null/false) değer alır. `MaintenanceAndOutbox` migration'ı hesap sınırı sayaçları için `AccountThrottles`, dayanıklı hesap e-postaları için `EmailOutbox` tablolarını ekler ve `SyncChanges` tablosuna sıkıştırma için `CreatedAt` ile indeksler ekler (mevcut değişiklikler migration zamanını alır). Kayıt ilişkileri kullanıcı kimliğini içerir. Hesap silme işleminde bu tablolardaki kullanıcı verileri birlikte silinir. `AccountThrottles` ve `EmailOutbox` kullanıcıya bağlı değildir; satırları süreleri dolunca bakım servisi siler. Genel başlangıç verisi eklenmez.
 
 ## Yerel geliştirme
 
@@ -50,6 +50,9 @@ Migration eklemek için `dotnet ef migrations add <Name> --project src/LifeTrack
 | `AllowedHosts` | API'nin yanıt verdiği host adları, `;` ile ayrılır (varsayılan `*`). Health probe'larının kullandığı adı da ekle. |
 | `Health__AllowedNetworks__0` | İsteğe bağlı. Ayarlanırsa `/health/*` yalnızca bu CIDR aralıklarından erişilebilir, diğerleri 404 alır. |
 | `AppLinks__AppleAppId`, `AppLinks__AndroidPackage`, `AppLinks__AndroidSha256Fingerprints__0` | Universal Links / App Links. `AppleAppId` `TEAMID.bundle.id` biçimindedir. Ayarlanınca `/.well-known/apple-app-site-association` ve `/.well-known/assetlinks.json` hesap bağlantısı yollarını uygulamaya bağlar; ayarlanmazsa 404 döner. |
+| `RevenueCat__WebhookAuthorization` | RevenueCat webhook'unun `Authorization` başlığında göndereceği değerin aynısı (ör. `Bearer <rastgele-uzun-değer>`). Boşsa (varsayılan) `POST /billing/revenuecat/webhook` 404 döner. |
+| `RevenueCat__SecretApiKey` | İsteğe bağlı RevenueCat gizli (secret, v1) API anahtarı. Ayarlanırsa webhook ve `POST /billing/refresh` aboneyi `GET https://api.revenuecat.com/v1/subscribers/{app_user_id}` ile okur; ayarlanmazsa webhook payload'ı kullanılır ve refresh yalnızca kayıtlı durumu döner. |
+| `RevenueCat__EntitlementId` | Premium sayılan entitlement kimliği, varsayılan `premium`. |
 | `ASPNETCORE_ENVIRONMENT` | Geliştirme için `Development`, dağıtımda `Production` |
 | `POSTGRES_PASSWORD` | Compose geliştirme veritabanının parolası |
 
@@ -66,7 +69,9 @@ Kaynaklar `/api/v1` altında sunulur. JWT gerektiren uçlara `Authorization: Bea
 | `/planner/items`, `/planner/series`, `/planner/occurrences` | GET liste (`from`, `to` gün aralığı; occurrence için `seriesId`), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
 | `/planner/templates` | GET liste (ada göre), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
 | `/pomodoro/sessions` | GET liste (`from`, `to` instant aralığı `startedAt` üzerinde), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
-| `/analytics/report` | GET rapor (`from`, `to`, `timeZone` zorunlu; `bucket`, `weekStartsOn`, `projectIds`, `categoryIds`, `tags` isteğe bağlı) |
+| `/goals` | GET liste (başlığa göre; arşivliler için `includeArchived=true`), GET /{id}, POST oluştur, PUT /{id}, DELETE /{id}?version=N |
+| `/billing` | POST `revenuecat/webhook` (anonim, RevenueCat), POST `refresh`, POST `dev/premium` (yalnızca Development) |
+| `/analytics/report` | GET rapor (yalnızca premium) (`from`, `to`, `timeZone` zorunlu; `bucket`, `weekStartsOn`, `projectIds`, `categoryIds`, `tags` isteğe bağlı) |
 | `/timer` | GET active. POST start, repeat, switch, pause, resume, stop, cancel. |
 | `/sync` | POST push. GET pull, bootstrap, status. |
 
@@ -90,9 +95,28 @@ Planlayıcı kayıtları kullanıcının yerel takvim gününe bağlıdır: `dat
 - Kurallar: `endedAt` `startedAt`'tan sonra, aralık en fazla 7 gün ve `endedAt` sunucu saatinden en fazla 5 dakika ileride olabilir. `focusSeconds` ve `breakSeconds` 0–604800, toplamları aralığı en fazla 60 saniye aşabilir. Turlar 0–1000, `focusMinutes` 1–180, `shortBreakMinutes` 1–60, `longBreakMinutes` 1–120. Bağlantılar süre kayıtlarıyla aynı kurallara uyar: görev projesini belirler, arşivli proje veya kategori yalnızca değişmiyorsa kabul edilir.
 - Liste `startedAt` sırasıyla döner; `from` dahil, `to` hariç instant'lardır. Sayfa boyutu varsayılan 100, en fazla 250. Silinmiş bir kimlikle yeniden oluşturma kaydı daha yüksek sürümle geri getirir.
 
+### Hedefler
+
+`Goal`, günlük veya haftalık süre hedefidir. REST ve sync push/pull ile yazılır ve okunur (`entityType`: `Goal`, payload REST `data` gövdesiyle aynıdır). İlerleme ve seriler cihazda hesaplanır; sunucu yalnızca saklar ve senkronize eder.
+
+- Alanlar: `title` (kırpılır, 1–80 karakter), `period` (`Daily` veya `Weekly`), `targetMinutes` (`Daily` için 1–1440, `Weekly` için 1–10080), `categoryId`, `projectId` (en fazla biri), `color` (en fazla 20 karakter, kategori ve projeyle aynı), `isArchived`.
+- Bağlı kategori ve proje kullanıcıya ait ve silinmemiş olmalıdır (yoksa `not_found`); arşivli olan yalnızca bağlantı değişmiyorsa kabul edilir. Planlayıcı blokları ve gün şablonlarında olduğu gibi bağlı proje veya kategori silinince hedef ve bağlantı kimliği kalır; istemciler artık var olmayan bağlantıyı yok sayar.
+- Hesap başına en fazla 100 hedef (`quota_exceeded`). Liste varsayılan olarak arşivlenmemiş hedefleri başlık sırasıyla döner; sayfa boyutu varsayılan 100, en fazla 250.
+
+### Premium ve RevenueCat
+
+Profil (`GET`/`PUT /users/me`) `premium` nesnesini içerir: `{ "active": bool, "expiresAt": string|null, "productId": string|null, "willRenew": bool }`. `active`, `expiresAt` gelecekteyse doğrudur. Süresiz (lifetime) satın alımlar `expiresAt` olarak `9999-12-31T23:59:59Z` taşır. Mobil uygulama RevenueCat'e kullanıcının UUID'siyle giriş yapar.
+
+- `POST /billing/revenuecat/webhook`: anonimdir; `Authorization` başlığı `RevenueCat__WebhookAuthorization` ile sabit zamanlı karşılaştırılır (yanlışsa 401 `unauthorized`, ayar boşsa 404). Doğrulanmış her olay 200 ve `data.outcome` (`Applied`, `Duplicate`, `Stale`, `Ignored`) alır, böylece RevenueCat tekrar denemez; gövdesi webhook olmayan istek 400 `validation_error` alır. Olay kimlikleri `RevenueCatEvents` tablosunda tutulur ve tekrar gelen olay hiçbir şey değiştirmez (`Duplicate`). Kullanıcı `app_user_id`, `original_app_user_id` ve `aliases` içindeki ilk bilinen UUID'dir; `$RCAnonymousID:` kimlikleri ve bilinmeyen kullanıcılar yok sayılır.
+- Yalnızca `entitlement_ids` içinde `RevenueCat__EntitlementId` bulunan olaylar entitlement'ı değiştirir: `INITIAL_PURCHASE`, `RENEWAL`, `PRODUCT_CHANGE`, `UNCANCELLATION` bitişi (`expiration_at_ms`, yoksa süresiz) ve ürünü yazar, `willRenew` doğru olur; `NON_RENEWING_PURCHASE` aynısını `willRenew` yanlış olarak yapar; `CANCELLATION` yalnızca `willRenew`'i kapatır; `EXPIRATION` bitişi olay süresine çeker. `BILLING_ISSUE`, `TEST` ve diğer türler değişiklik yapmaz. `TRANSFER` (genelde entitlement listesi taşımaz) `transferred_from` kullanıcılarından premium'u kaldırır, ardından `transferred_to` kullanıcılarını yeniler (REST anahtarı yoksa gönderenlerin durumu taşınır).
+- Kullanıcıya en son uygulanan olaydan (`event_timestamp_ms`) eski olaylar yok sayılır (`Stale`). `RevenueCat__SecretApiKey` ayarlıysa durum olay payload'ı yerine RevenueCat REST API'sinden okunur (`subscriber.entitlements[<id>].expires_date`/`product_identifier`, `subscriber.subscriptions[<ürün>].unsubscribe_detected_at`); API'ye ulaşılamazsa payload kullanılır.
+- `POST /billing/refresh` (JWT): anahtar ayarlıysa çağıranı REST API'den yeniler ve o ana kadarki olayları kapsadığı için daha eski geciken olayları geçersiz kılar; her durumda `premium` nesnesini döner. RevenueCat'e ulaşılamazsa 503 `billing_unavailable`. Uygulama satın alma veya geri yüklemeden hemen sonra çağırır.
+- `POST /billing/dev/premium` (JWT, yalnızca Development, diğer ortamlarda 404): `{ "active": true }` 30 günlük premium (`productId` `dev_premium`) verir, `false` kaldırır; `premium` nesnesini döner.
+- Webhook IP başına dakikada 120, billing uçları kullanıcı başına dakikada 20 istekle sınırlıdır.
+
 ### Analiz raporu
 
-`GET /api/v1/analytics/report` kullanıcının silinmemiş süre kayıtları ve pomodoro oturumlarından salt okunur bir rapor hesaplar. Mobil uygulama aynı raporu çevrimdışı hesapladığı için tanımlar sözleşmenin parçasıdır.
+`GET /api/v1/analytics/report` premium özelliğidir; premium olmayan kullanıcı 403 `premium_required` alır. Rapor kullanıcının silinmemiş süre kayıtları ve pomodoro oturumlarından salt okunur bir rapor hesaplar. Mobil uygulama aynı raporu çevrimdışı hesapladığı için tanımlar sözleşmenin parçasıdır.
 
 - Sorgu: `from`, `to` (`YYYY-MM-DD`, dahil yerel günler, `to` ≥ `from`, en fazla 1100 gün, 1970–2200), `timeZone` (IANA kimliği), `bucket` (`day`, `week`, `month`; varsayılan 31 güne kadar gün, 183 güne kadar hafta, sonrası ay), `weekStartsOn` (0 = Pazar … 6, varsayılan 1), tekrarlanabilir `projectIds`, `categoryIds`, `tags`. Aynı türdeki değerler VEYA, farklı türler VE ile birleşir; etiketler büyük/küçük harf duyarsızdır. Oturumlar yalnızca proje ve kategoriyle süzülür. Geçersiz değerler 400 `validation_error` alır.
 - Aralık R, `from` gününün yerel gece yarısından `to`+1 gününün yerel gece yarısına kadardır; önceki aralık aynı sayıda gün öncesidir. Var olmayan yerel gece yarısı (DST boşluğu) ondan sonraki ilk instant'a, iki kez yaşanan gece yarısı ilkine eşlenir.
@@ -132,6 +156,10 @@ Kötüye kullanım sınırları:
 - Liste uçlarında `pageNumber` en fazla 10.000'dir.
 
 Tüm yanıtlar `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` ve `Referrer-Policy: no-referrer` taşır; `/auth` ve `/users` yanıtları ayrıca `Cache-Control: no-store` ile döner.
+
+### Proje saatlik ücreti
+
+`ProjectInput` isteğe bağlı `hourlyRate` (0–1.000.000, en fazla 2 ondalık, numeric(12,2)) ve `currency` (ISO 4217, tam olarak 3 büyük ASCII harf) alanlarını içerir. `hourlyRate` verilirse `currency` zorunludur; ikisi de gönderilmezse null olur, böylece eski istemciler çalışmaya devam eder. Alanlar REST, sync push ve pull üzerinden aynı şekilde akar; geçersiz değerler `validation_error` alır.
 
 ### Kaynak düzenleme
 
@@ -208,7 +236,7 @@ Değişiklik günlüğü (`SyncChanges`) sıkıştırılır: 30 günden eski bir
 }
 ```
 
-Push türleri `Category`, `Project`, `ProjectTask`, `TimeEntry`, `PlannerItem`, `PlannerSeries`, `PlannerOccurrence`, `DayTemplate` ve `PomodoroSession`. `TimerSession` pull üzerinden güncellenir. Batches en fazla 50 mutation içerir ve sırasıyla uygulanır. `data` dizisinde her değişiklik için `mutationId`, `applied`, `data`, `errorCode` ve `detail` bulunur. Kısmi başarı mümkündür. Başarılı mutation aynı kimlik ve gövdeyle güvenli biçimde tekrarlanabilir. Çakışma çözümünde son sürümü çekip kullanıcının değişikliğini yeni mutation kimliğiyle gönder. Create sürümü sıfırdır ve Delete payload almaz. Cihaz saati conflict sırası veya sunucu cursor'u belirlemez. Payload'lar REST gövdeleriyle aynı alan kurallarıyla (zorunlu alanlar, uzunluk ve aralık sınırları, iç içe `activity` ve `blocks`) doğrulanır; geçersiz mutation `validation_error`, beklenmeyen bir sunucu hatası ise `internal_error` sonucu alır ve geri alınır, batch'in kalanı uygulanmaya devam eder. Mutation makbuzları 30 gün saklanır; daha eski bir mutation'ın tekrarı kayıtlı sonucu değil çakışma hatası alır. Değişiklik günlüğü yukarıda anlatıldığı gibi sıkıştırılır, tamamen temizlenmez.
+Push türleri `Category`, `Project`, `ProjectTask`, `TimeEntry`, `PlannerItem`, `PlannerSeries`, `PlannerOccurrence`, `DayTemplate`, `PomodoroSession` ve `Goal`. `TimerSession` pull üzerinden güncellenir. Batches en fazla 50 mutation içerir ve sırasıyla uygulanır. `data` dizisinde her değişiklik için `mutationId`, `applied`, `data`, `errorCode` ve `detail` bulunur. Kısmi başarı mümkündür. Başarılı mutation aynı kimlik ve gövdeyle güvenli biçimde tekrarlanabilir. Çakışma çözümünde son sürümü çekip kullanıcının değişikliğini yeni mutation kimliğiyle gönder. Create sürümü sıfırdır ve Delete payload almaz. Cihaz saati conflict sırası veya sunucu cursor'u belirlemez. Payload'lar REST gövdeleriyle aynı alan kurallarıyla (zorunlu alanlar, uzunluk ve aralık sınırları, iç içe `activity` ve `blocks`) doğrulanır; geçersiz mutation `validation_error`, beklenmeyen bir sunucu hatası ise `internal_error` sonucu alır ve geri alınır, batch'in kalanı uygulanmaya devam eder. Mutation makbuzları 30 gün saklanır; daha eski bir mutation'ın tekrarı kayıtlı sonucu değil çakışma hatası alır. Değişiklik günlüğü yukarıda anlatıldığı gibi sıkıştırılır, tamamen temizlenmez.
 
 ### Bakım servisi
 
@@ -220,6 +248,7 @@ Push türleri `Category`, `Project`, `ProjectTask`, `TimeEntry`, `PlannerItem`, 
 - Penceresi ve kilidi bitmiş `AccountThrottles` satırları.
 - 7 günden eski `EmailOutbox` satırları.
 - `SyncChanges` sıkıştırması (30 günden eski, yerini daha yeni bir değişikliğe bırakmış ve tombstone olmayan satırlar).
+- 30 günden eski işlenmiş RevenueCat olay kimlikleri (`RevenueCatEvents`). Daha sonra tekrar gelen eski bir olay yine kullanıcının son uyguladığı olaydan eski olduğu için yok sayılır.
 
 ## Dağıtım
 

@@ -46,6 +46,13 @@ builder.Services.AddScoped<WorkService>();
 builder.Services.AddScoped<TimerService>();
 builder.Services.AddScoped<SyncService>();
 builder.Services.AddScoped<AnalyticsService>();
+builder.Services.AddSingleton(BillingSettings.Read(config));
+builder.Services.AddScoped<BillingService>();
+builder.Services.AddHttpClient<RevenueCatClient>(client =>
+{
+    client.BaseAddress = RevenueCatClient.BaseAddress;
+    client.Timeout = TimeSpan.FromSeconds(10);
+});
 builder.Services.AddSingleton<IValidator<ActivityInput>, ActivityValidator>();
 
 builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connection));
@@ -133,6 +140,17 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy("sync", context => RateLimitPartition.GetFixedWindowLimiter(
         context.User.FindFirst("sub")?.Value ?? ClientAddress.Partition(context.Connection.RemoteIpAddress),
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 60, Window = TimeSpan.FromMinutes(1) }));
+    // RevenueCat delivers from a few addresses, so the webhook gets a larger per-address budget than sign-in.
+    options.AddPolicy("webhook", context => RateLimitPartition.GetSlidingWindowLimiter(
+        ClientAddress.Partition(context.Connection.RemoteIpAddress),
+        _ => new SlidingWindowRateLimiterOptions
+        {
+            PermitLimit = 120, Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 6
+        }));
+    // Refresh calls the RevenueCat API, so billing actions get a small per-user budget.
+    options.AddPolicy("billing", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.User.FindFirst("sub")?.Value ?? ClientAddress.Partition(context.Connection.RemoteIpAddress),
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(1) }));
     // Every authenticated request also counts against a per-user budget; anonymous endpoints use the auth policy.
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
         context.User.FindFirst("sub")?.Value is { } user

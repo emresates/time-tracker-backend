@@ -16,7 +16,9 @@ public sealed record ProjectInput(
     [MaxLength(20)] string? Color = null, [MaxLength(80)] string? Icon = null,
     ProjectStatus Status = ProjectStatus.Active, Priority Priority = Priority.Normal,
     [Range(0, long.MaxValue)] long? EstimatedDurationSeconds = null,
-    DateOnly? StartDate = null, DateOnly? DueDate = null, int SortOrder = 0);
+    DateOnly? StartDate = null, DateOnly? DueDate = null, int SortOrder = 0,
+    decimal? HourlyRate = null,
+    [RegularExpression("^[A-Z]{3}$", ErrorMessage = "Currency must be an ISO 4217 code of three uppercase letters.")] string? Currency = null);
 
 public sealed record TaskInput(
     [Required, MaxLength(200)] string Title, Guid ProjectId,
@@ -52,7 +54,7 @@ public sealed record ProjectView(Guid Id, ProjectInput Data, bool IsArchived, lo
 {
     public static ProjectView From(Project x) => new(x.Id,
         new(x.Name, x.Description, x.CategoryId, x.Color, x.Icon, x.Status, x.Priority,
-            x.EstimatedDurationSeconds, x.StartDate, x.DueDate, x.SortOrder),
+            x.EstimatedDurationSeconds, x.StartDate, x.DueDate, x.SortOrder, x.HourlyRate, x.Currency),
         x.Status == ProjectStatus.Archived, x.Version, x.CreatedAt, x.UpdatedAt);
 }
 

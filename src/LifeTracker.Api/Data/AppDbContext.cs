@@ -25,6 +25,8 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<PlannerOccurrence> PlannerOccurrences => Set<PlannerOccurrence>();
     public DbSet<DayTemplate> DayTemplates => Set<DayTemplate>();
     public DbSet<PomodoroSession> PomodoroSessions => Set<PomodoroSession>();
+    public DbSet<Goal> Goals => Set<Goal>();
+    public DbSet<RevenueCatEvent> RevenueCatEvents => Set<RevenueCatEvent>();
     public DbSet<SyncChange> SyncChanges => Set<SyncChange>();
     public DbSet<MutationReceipt> MutationReceipts => Set<MutationReceipt>();
     public DbSet<AccountThrottleEntry> AccountThrottles => Set<AccountThrottleEntry>();
@@ -42,6 +44,14 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             e.Property(x => x.AvatarUrl).HasMaxLength(2048);
             e.Property(x => x.TimeZone).HasMaxLength(100);
             e.Property(x => x.Language).HasMaxLength(35);
+            e.Property(x => x.PremiumProductId).HasMaxLength(200);
+        });
+        // Not tied to users: an event id is kept even when the event matched no account.
+        model.Entity<RevenueCatEvent>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).HasMaxLength(200);
+            e.HasIndex(x => x.ReceivedAt);
         });
         model.Entity<UserSettings>(e =>
         {
@@ -93,6 +103,10 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
 
         var projects = Owned<Project>(model);
         Describable(projects);
+        projects.Property(x => x.HourlyRate).HasPrecision(12, 2);
+        projects.Property(x => x.Currency).HasMaxLength(3).IsFixedLength();
+        projects.ToTable(t => t.HasCheckConstraint("CK_Projects_HourlyRate",
+            "\"HourlyRate\" IS NULL OR (\"HourlyRate\" BETWEEN 0 AND 1000000 AND \"Currency\" IS NOT NULL)"));
         projects.HasOne<Category>().WithMany().HasForeignKey(x => new { x.UserId, x.CategoryId })
             .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
 
@@ -193,6 +207,20 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
         pomodoro.HasOne<ProjectTask>().WithMany().HasForeignKey(x => new { x.UserId, x.ProjectId, x.ProjectTaskId })
             .HasPrincipalKey(x => new { x.UserId, x.ProjectId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+
+        var goals = Owned<Goal>(model);
+        goals.Property(x => x.Title).HasMaxLength(80);
+        goals.Property(x => x.Color).HasMaxLength(20);
+        goals.ToTable(t =>
+        {
+            t.HasCheckConstraint("CK_Goals_Target",
+                "\"TargetMinutes\" >= 1 AND \"TargetMinutes\" <= CASE WHEN \"Period\" = 0 THEN 1440 ELSE 10080 END");
+            t.HasCheckConstraint("CK_Goals_Link", "\"CategoryId\" IS NULL OR \"ProjectId\" IS NULL");
+        });
+        goals.HasOne<Category>().WithMany().HasForeignKey(x => new { x.UserId, x.CategoryId })
+            .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
+        goals.HasOne<Project>().WithMany().HasForeignKey(x => new { x.UserId, x.ProjectId })
+            .HasPrincipalKey(x => new { x.UserId, x.Id }).OnDelete(DeleteBehavior.NoAction);
 
         model.Entity<SyncChange>(e =>
         {

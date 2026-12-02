@@ -15,6 +15,19 @@ public sealed class User
     public DayOfWeek WeekStartDay { get; set; } = DayOfWeek.Monday;
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
+    /// <summary>End of the premium entitlement (UTC). Null means no purchase; lifetime purchases use <c>BillingService.Lifetime</c>.</summary>
+    public DateTimeOffset? PremiumExpiresAt { get; set; }
+    public string? PremiumProductId { get; set; }
+    public bool PremiumWillRenew { get; set; }
+    /// <summary>Time of the newest RevenueCat event (or REST refresh) applied to the premium fields; older events are ignored.</summary>
+    public DateTimeOffset? PremiumEventAt { get; set; }
+}
+
+/// <summary>A RevenueCat webhook event id that was already handled, so retried deliveries are no-ops. Pruned by maintenance.</summary>
+public sealed class RevenueCatEvent
+{
+    public required string Id { get; set; }
+    public DateTimeOffset ReceivedAt { get; set; }
 }
 
 public sealed class UserSettings

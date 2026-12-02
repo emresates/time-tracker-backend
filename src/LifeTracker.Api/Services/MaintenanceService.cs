@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore;
 namespace LifeTracker.Api.Services;
 
 public sealed record MaintenanceResult(int Receipts, int Sessions, int AccountTokens, int Throttles, int EmailOutbox,
-    int SyncChanges);
+    int SyncChanges, int WebhookEvents);
 
 /// <summary>
 /// Periodic cleanup. Every step deletes in batches of <c>Maintenance:BatchSize</c> rows (one statement and implicit
@@ -22,6 +22,8 @@ public sealed record MaintenanceResult(int Receipts, int Sessions, int AccountTo
 /// <item>Outbox rows older than <see cref="EmailDispatcher.Retention"/>. Their links were cleared when they were sent or
 /// failed, and every account token they could carry has expired.</item>
 /// <item>Sync change compaction: see <see cref="CompactSyncChangesAsync"/>.</item>
+/// <item>Processed RevenueCat webhook event ids older than <see cref="WebhookEventRetention"/>. RevenueCat stops retrying a
+/// delivery long before that, and a later replay is still ignored if it is older than the user's last applied event.</item>
 /// </list>
 /// </summary>
 public sealed class MaintenanceService(IServiceScopeFactory scopes, TimeProvider clock, IConfiguration config,
@@ -31,6 +33,7 @@ public sealed class MaintenanceService(IServiceScopeFactory scopes, TimeProvider
     public static readonly TimeSpan SessionRetention = TimeSpan.FromDays(7);
     public static readonly TimeSpan AccountTokenRetention = TimeSpan.FromDays(1);
     public static readonly TimeSpan SyncCompactionAge = TimeSpan.FromDays(30);
+    public static readonly TimeSpan WebhookEventRetention = TimeSpan.FromDays(30);
     private static readonly TimeSpan FirstRun = TimeSpan.FromMinutes(5);
 
     private readonly TimeSpan interval = TimeSpan.FromMinutes(Math.Max(1, config.GetValue("Maintenance:IntervalMinutes", 360)));
@@ -59,6 +62,7 @@ public sealed class MaintenanceService(IServiceScopeFactory scopes, TimeProvider
         var sessionCutoff = now - SessionRetention;
         var tokenCutoff = now - AccountTokenRetention;
         var outboxCutoff = now - EmailDispatcher.Retention;
+        var webhookCutoff = now - WebhookEventRetention;
 
         var result = new MaintenanceResult(
             await StepAsync("mutation receipts", db => DeleteBatchesAsync(() =>
@@ -71,9 +75,11 @@ public sealed class MaintenanceService(IServiceScopeFactory scopes, TimeProvider
                 db.AccountThrottles.Where(x => x.ExpiresAt <= now).OrderBy(x => x.ExpiresAt), ct), ct),
             await StepAsync("email outbox", db => DeleteBatchesAsync(() =>
                 db.EmailOutbox.Where(x => x.CreatedAt < outboxCutoff).OrderBy(x => x.CreatedAt), ct), ct),
-            await StepAsync("sync changes", db => CompactSyncChangesAsync(db, now - SyncCompactionAge, ct), ct));
+            await StepAsync("sync changes", db => CompactSyncChangesAsync(db, now - SyncCompactionAge, ct), ct),
+            await StepAsync("webhook events", db => DeleteBatchesAsync(() =>
+                db.RevenueCatEvents.Where(x => x.ReceivedAt < webhookCutoff).OrderBy(x => x.ReceivedAt), ct), ct));
 
-        if (result != new MaintenanceResult(0, 0, 0, 0, 0, 0))
+        if (result != new MaintenanceResult(0, 0, 0, 0, 0, 0, 0))
             logger.LogInformation("Maintenance removed {Result}.", result);
         return result;
     }

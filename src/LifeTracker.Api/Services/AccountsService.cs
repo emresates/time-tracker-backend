@@ -213,7 +213,8 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
     }
 
     public async Task<Profile> GetProfileAsync(Guid userId, CancellationToken ct) =>
-        ToProfile(await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == userId, ct) ?? throw ApiException.Missing());
+        ToProfile(await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == userId, ct) ?? throw ApiException.Missing(),
+            clock.GetUtcNow());
 
     public async Task<Profile> UpdateProfileAsync(Guid userId, UpdateProfileRequest request, CancellationToken ct)
     {
@@ -233,7 +234,7 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
         user.UpdatedAt = clock.GetUtcNow();
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        return ToProfile(user);
+        return ToProfile(user, user.UpdatedAt);
     }
 
     public async Task ChangePasswordAsync(Guid userId, ChangePasswordRequest request, CancellationToken ct)
@@ -301,6 +302,7 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
 
     private static ApiException InvalidAccountToken() => ApiException.Invalid("The account token is invalid or expired.");
     private static string Normalize(string email) => email.Trim().ToUpperInvariant();
-    private static Profile ToProfile(User user) => new(user.Id, user.Email, user.Username, user.DisplayName, user.AvatarUrl,
-        user.EmailVerified, user.TimeZone, user.Language, user.WeekStartDay, user.CreatedAt, user.UpdatedAt);
+    private static Profile ToProfile(User user, DateTimeOffset now) => new(user.Id, user.Email, user.Username, user.DisplayName,
+        user.AvatarUrl, user.EmailVerified, user.TimeZone, user.Language, user.WeekStartDay, user.CreatedAt, user.UpdatedAt,
+        PremiumRules.Status(user, now));
 }

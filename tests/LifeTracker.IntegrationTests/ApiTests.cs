@@ -30,6 +30,8 @@ public sealed class ApiFixture : IAsyncLifetime
     public WebApplicationFactory<Program> App { get; private set; } = null!;
     public TestClock Clock { get; } = new();
     public TestMailbox Mail { get; } = new();
+    public TestRevenueCat RevenueCat { get; } = new();
+    public const string WebhookAuthorization = "Bearer integration-webhook-secret";
 
     public async Task InitializeAsync()
     {
@@ -44,11 +46,13 @@ public sealed class ApiFixture : IAsyncLifetime
         SetEnvironment("AppLinks__AppleAppId", "ABCDE12345.com.example.lifetracker");
         SetEnvironment("AppLinks__AndroidPackage", "com.example.lifetracker");
         SetEnvironment("AppLinks__AndroidSha256Fingerprints", "AA:BB:CC");
+        SetEnvironment("RevenueCat__WebhookAuthorization", WebhookAuthorization);
         App = new WebApplicationFactory<Program>().WithWebHostBuilder(builder => builder.UseEnvironment("Development")
             .ConfigureServices(services =>
             {
                 services.Replace(ServiceDescriptor.Singleton<TimeProvider>(Clock));
                 services.Replace(ServiceDescriptor.Singleton<IEmailTransport>(Mail));
+                services.AddHttpClient<RevenueCatClient>().ConfigurePrimaryHttpMessageHandler(() => RevenueCat);
                 // Tokens are issued on the test clock, so their lifetime must be checked on it too; otherwise every
                 // login after a test advances the clock gets a token that is "not valid yet" by the real clock.
                 services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, options =>
@@ -454,6 +458,11 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
         var today = DateOnly.FromDateTime(fixture.Clock.GetUtcNow().UtcDateTime);
         var day = today.AddDays(-3);
         DateTimeOffset At(DateOnly date, int hour, int minute = 0) => new(date.ToDateTime(new TimeOnly(hour, minute)), TimeSpan.Zero);
+        // The report is a premium feature.
+        Assert.Equal("premium_required", await ErrorCodeAsync(
+            await owner.GetAsync($"api/v1/analytics/report?from={day:yyyy-MM-dd}&to={day:yyyy-MM-dd}&timeZone=UTC"), HttpStatusCode.Forbidden));
+        await PostAsync<PremiumStatus>(owner, "billing/dev/premium", new DevPremiumRequest(true));
+        await PostAsync<PremiumStatus>(other, "billing/dev/premium", new DevPremiumRequest(true));
 
         var project = await PostAsync<ProjectView>(owner, "projects", new CreateResource<ProjectInput>(null, new("Analiz")));
         await PostAsync<TimeEntryView>(owner, "time-entries", new CreateResource<TimeEntryInput>(null,
@@ -1053,6 +1062,23 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
         Assert.Equal("quota_exceeded", sync.ErrorCode);
         // Projects have their own budget.
         await PostAsync<ProjectView>(client, "projects", new CreateResource<ProjectInput>(null, new("Project")));
+
+        // Goals: at most 100 per account.
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            db.Goals.AddRange(Enumerable.Range(0, UserQuotas.Goals).Select(i => new Goal
+            {
+                Id = Guid.NewGuid(), UserId = profile.Id, Title = $"Goal {i}", Period = GoalPeriod.Daily, TargetMinutes = 30,
+                Version = 1, CreatedAt = now, UpdatedAt = now
+            }));
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal("quota_exceeded", await ErrorCodeAsync(await client.PostAsJsonAsync("api/v1/goals",
+            new CreateResource<GoalInput>(null, new("One more", GoalPeriod.Weekly, 60)), Json), HttpStatusCode.BadRequest));
+        var goalSync = Assert.Single(await PushAsync(client, new SyncMutation(Guid.NewGuid(), "Goal", Guid.NewGuid(),
+            MutationOperation.Create, 0, JsonSerializer.SerializeToElement(new GoalInput("One more", GoalPeriod.Daily, 60), Json), null, device)));
+        Assert.Equal("quota_exceeded", goalSync.ErrorCode);
     }
 
     [Fact]
@@ -1296,6 +1322,361 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
         Assert.Equal(15, latest[secondEntry].Payload.GetProperty("durationSeconds").GetInt64());
         Assert.Equal("TimerSession", latest[third.Id].EntityType);
         Assert.True(latest[second.Id].Cursor > latest[first.Id].Cursor);
+    }
+
+    [Fact]
+    public async Task GoalsCrudSyncValidateAndStayPrivate()
+    {
+        using var owner = fixture.CreateClient(NextAddress());
+        using var other = fixture.CreateClient(NextAddress());
+        var device = Guid.NewGuid();
+        await LoginNewAsync(owner, device);
+        await LoginNewAsync(other, Guid.NewGuid());
+        var start = await ReadAsync<SyncStatus>(await owner.GetAsync("api/v1/sync/status"));
+        SyncMutation Mutation(Guid id, MutationOperation operation, long version, object? payload) =>
+            new(Guid.NewGuid(), "Goal", id, operation, version,
+                payload is null ? null : JsonSerializer.SerializeToElement(payload, Json), null, device);
+
+        var category = await PostAsync<CategoryView>(owner, "categories", new CreateResource<CategoryInput>(null, new("Okuma")));
+        var project = await PostAsync<ProjectView>(owner, "projects", new CreateResource<ProjectInput>(null, new("Kod")));
+        var foreign = await PostAsync<CategoryView>(other, "categories", new CreateResource<CategoryInput>(null, new("Yabancı")));
+
+        // REST create trims the title; the wire format uses enum names and the usual { id, data, version } view.
+        var daily = await PostAsync<GoalView>(owner, "goals", new CreateResource<GoalInput>(null,
+            new("  Günlük okuma ", GoalPeriod.Daily, 45, CategoryId: category.Id, Color: "#22aa88")));
+        Assert.Equal("Günlük okuma", daily.Data.Title);
+        Assert.Equal(1, daily.Version);
+        using (var response = await owner.GetAsync($"api/v1/goals/{daily.Id}"))
+        using (var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
+        {
+            var data = document.RootElement.GetProperty("data").GetProperty("data");
+            Assert.Equal("Daily", data.GetProperty("period").GetString());
+            Assert.Equal(45, data.GetProperty("targetMinutes").GetInt32());
+            Assert.Equal(category.Id, data.GetProperty("categoryId").GetGuid());
+            Assert.Equal(JsonValueKind.Null, data.GetProperty("projectId").ValueKind);
+            Assert.False(data.GetProperty("isArchived").GetBoolean());
+        }
+
+        // Sync create.
+        var id = Guid.NewGuid();
+        var weekly = new GoalInput("Haftalık kod", GoalPeriod.Weekly, 600, ProjectId: project.Id);
+        var created = Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Create, 0, weekly)));
+        Assert.True(created.Applied, created.Detail);
+        Assert.Equal("Weekly", created.Data!.Value.GetProperty("data").GetProperty("period").GetString());
+        Assert.Equal("duplicate_resource", Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Create, 0, weekly))).ErrorCode);
+
+        // Field rules through sync and REST.
+        var invalid = await PushAsync(owner,
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, weekly with { Period = GoalPeriod.Daily, TargetMinutes = 1441 }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, weekly with { TargetMinutes = 10_081 }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, weekly with { TargetMinutes = 0 }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, weekly with { CategoryId = category.Id }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, weekly with { Title = "  " }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, weekly with { Title = new string('x', 81) }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, weekly with { Color = new string('x', 21) }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, new { title = "Bad period", period = "Monthly", targetMinutes = 10 }));
+        Assert.All(invalid, x => Assert.Equal("validation_error", x.ErrorCode));
+        Assert.Equal("validation_error", await ErrorCodeAsync(await owner.PostAsJsonAsync("api/v1/goals",
+            new CreateResource<GoalInput>(null, new("Too long", GoalPeriod.Daily, 1441)), Json), HttpStatusCode.BadRequest));
+        var links = await PushAsync(owner,
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, weekly with { ProjectId = Guid.NewGuid() }),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, weekly with { ProjectId = null, CategoryId = foreign.Id }));
+        Assert.All(links, x => Assert.Equal("not_found", x.ErrorCode));
+
+        // Updates are versioned; archived goals are listed only on request; other accounts see nothing.
+        var archived = await ReadAsync<GoalView>(await owner.PutAsJsonAsync($"api/v1/goals/{id}",
+            new UpdateResource<GoalInput>(1, weekly with { IsArchived = true, TargetMinutes = 10_080 }), Json));
+        Assert.Equal(2, archived.Version);
+        Assert.Equal("version_conflict", Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Update, 1, weekly))).ErrorCode);
+        Assert.Equal([daily.Id], (await ReadAsync<Page<GoalView>>(await owner.GetAsync("api/v1/goals"))).Items.Select(x => x.Id));
+        Assert.Equal(2, (await ReadAsync<Page<GoalView>>(await owner.GetAsync("api/v1/goals?includeArchived=true"))).TotalCount);
+        Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"api/v1/goals/{id}")).StatusCode);
+        Assert.Empty((await ReadAsync<Page<GoalView>>(await other.GetAsync("api/v1/goals?includeArchived=true"))).Items);
+
+        // Deleting a linked category leaves the goal and its link, as for planner blocks and day templates.
+        Assert.Equal(HttpStatusCode.NoContent, (await owner.DeleteAsync($"api/v1/categories/{category.Id}?version=1")).StatusCode);
+        Assert.Equal(category.Id, (await ReadAsync<GoalView>(await owner.GetAsync($"api/v1/goals/{daily.Id}"))).Data.CategoryId);
+
+        Assert.True(Assert.Single(await PushAsync(owner, Mutation(id, MutationOperation.Delete, 2, null))).Applied);
+        Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync($"api/v1/goals/{id}")).StatusCode);
+        var feed = await ReadAsync<SyncPage>(await owner.GetAsync($"api/v1/sync/pull?after={start.LatestCursor}&pageSize=250"));
+        var changes = feed.Items.Where(x => x.EntityId == id).OrderBy(x => x.Cursor).ToArray();
+        Assert.Equal([false, false, true], changes.Select(x => x.Deleted));
+        Assert.All(changes, x => Assert.Equal("Goal", x.EntityType));
+        Assert.Equal(10_080, changes[1].Payload.GetProperty("data").GetProperty("targetMinutes").GetInt32());
+        var bootstrap = await ReadAsync<SyncPage>(await owner.GetAsync("api/v1/sync/bootstrap?pageSize=250"));
+        Assert.Contains(bootstrap.Items, x => x.EntityType == "Goal" && x.EntityId == daily.Id && !x.Deleted);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await owner.DeleteAsync($"api/v1/goals/{daily.Id}?version=1")).StatusCode);
+        Assert.Empty((await ReadAsync<Page<GoalView>>(await owner.GetAsync("api/v1/goals?includeArchived=true"))).Items);
+    }
+
+    [Fact]
+    public async Task ProjectHourlyRateRoundTripsThroughRestAndSync()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        var device = Guid.NewGuid();
+        await LoginNewAsync(client, device);
+        var start = await ReadAsync<SyncStatus>(await client.GetAsync("api/v1/sync/status"));
+
+        var billed = await PostAsync<ProjectView>(client, "projects",
+            new CreateResource<ProjectInput>(null, new("Müşteri", HourlyRate: 85.5m, Currency: "EUR")));
+        Assert.Equal(85.5m, billed.Data.HourlyRate);
+        Assert.Equal("EUR", billed.Data.Currency);
+        using (var response = await client.GetAsync($"api/v1/projects/{billed.Id}"))
+        using (var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
+        {
+            var data = document.RootElement.GetProperty("data").GetProperty("data");
+            Assert.Equal(85.5m, data.GetProperty("hourlyRate").GetDecimal());
+            Assert.Equal("EUR", data.GetProperty("currency").GetString());
+        }
+
+        // Older clients omit both fields.
+        var legacy = await ReadAsync<ProjectView>(await client.PostAsJsonAsync("api/v1/projects", new { data = new { name = "Legacy" } }, Json));
+        Assert.Null(legacy.Data.HourlyRate);
+        Assert.Null(legacy.Data.Currency);
+
+        foreach (var input in new ProjectInput[]
+        {
+            new("No currency", HourlyRate: 10m), new("Three decimals", HourlyRate: 12.345m, Currency: "USD"),
+            new("Lowercase", HourlyRate: 10m, Currency: "usd"), new("Too high", HourlyRate: 1_000_000.01m, Currency: "USD"),
+            new("Negative", HourlyRate: -1m, Currency: "USD"),
+        })
+            Assert.Equal("validation_error", await ErrorCodeAsync(
+                await client.PostAsJsonAsync("api/v1/projects", new CreateResource<ProjectInput>(null, input), Json), HttpStatusCode.BadRequest));
+
+        SyncMutation Mutation(Guid id, MutationOperation operation, long version, object payload) =>
+            new(Guid.NewGuid(), "Project", id, operation, version, JsonSerializer.SerializeToElement(payload, Json), null, device);
+        var id = Guid.NewGuid();
+        var created = Assert.Single(await PushAsync(client, Mutation(id, MutationOperation.Create, 0,
+            new ProjectInput("Sync", HourlyRate: 1_000_000m, Currency: "TRY"))));
+        Assert.True(created.Applied, created.Detail);
+        var rejected = await PushAsync(client, Mutation(Guid.NewGuid(), MutationOperation.Create, 0, new ProjectInput("Bad", HourlyRate: 5m)),
+            Mutation(Guid.NewGuid(), MutationOperation.Create, 0, new ProjectInput("Bad", Currency: "EURO")));
+        Assert.All(rejected, x => Assert.Equal("validation_error", x.ErrorCode));
+        var cleared = Assert.Single(await PushAsync(client, Mutation(id, MutationOperation.Update, 1, new ProjectInput("Sync"))));
+        Assert.True(cleared.Applied, cleared.Detail);
+
+        var feed = await ReadAsync<SyncPage>(await client.GetAsync($"api/v1/sync/pull?after={start.LatestCursor}&pageSize=250"));
+        var payloads = feed.Items.Where(x => x.EntityId == id).OrderBy(x => x.Cursor).Select(x => x.Payload.GetProperty("data")).ToArray();
+        Assert.Equal(1_000_000m, payloads[0].GetProperty("hourlyRate").GetDecimal());
+        Assert.Equal("TRY", payloads[0].GetProperty("currency").GetString());
+        Assert.Equal(JsonValueKind.Null, payloads[1].GetProperty("hourlyRate").ValueKind);
+        Assert.Equal(85.5m, feed.Items.Single(x => x.EntityId == billed.Id).Payload.GetProperty("data").GetProperty("hourlyRate").GetDecimal());
+        await using var scope = fixture.App.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        Assert.Equal(85.50m, (await db.Projects.SingleAsync(x => x.Id == billed.Id)).HourlyRate);
+    }
+
+    [Fact]
+    public async Task PremiumGatesAnalyticsAndTheDevelopmentGrantToggles()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        var token = await LoginNewAsync(client, Guid.NewGuid());
+        var today = DateOnly.FromDateTime(fixture.Clock.GetUtcNow().UtcDateTime);
+        var report = $"api/v1/analytics/report?from={today.AddDays(-6):yyyy-MM-dd}&to={today:yyyy-MM-dd}&timeZone=UTC";
+
+        var profile = await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"));
+        Assert.Equal(new PremiumStatus(false, null, null, false), profile.Premium);
+        using (var response = await client.GetAsync("api/v1/users/me"))
+        using (var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
+        {
+            var premium = document.RootElement.GetProperty("data").GetProperty("premium");
+            Assert.False(premium.GetProperty("active").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, premium.GetProperty("expiresAt").ValueKind);
+            Assert.Equal(JsonValueKind.Null, premium.GetProperty("productId").ValueKind);
+            Assert.False(premium.GetProperty("willRenew").GetBoolean());
+        }
+        Assert.Equal("premium_required", await ErrorCodeAsync(await client.GetAsync(report), HttpStatusCode.Forbidden));
+
+        var granted = await PostAsync<PremiumStatus>(client, "billing/dev/premium", new DevPremiumRequest(true));
+        Assert.True(granted.Active);
+        Assert.Equal(BillingService.DevProductId, granted.ProductId);
+        Assert.Equal(fixture.Clock.GetUtcNow() + BillingService.DevGrant, granted.ExpiresAt!.Value, TimeSpan.FromSeconds(1));
+        Assert.Equal(granted, (await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"))).Premium);
+        var updated = await ReadAsync<Profile>(await client.PutAsJsonAsync("api/v1/users/me",
+            new UpdateProfileRequest("Premium", null, "Europe/Istanbul", "tr", DayOfWeek.Monday), Json));
+        Assert.True(updated.Premium.Active);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync(report)).StatusCode);
+        // Without a RevenueCat secret key, refresh returns the stored state.
+        Assert.Equal(granted, await PostAsync<PremiumStatus>(client, "billing/refresh", new { }));
+
+        // Premium ends at its expiry.
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var expired = fixture.Clock.GetUtcNow().AddSeconds(-1);
+            await db.Users.Where(x => x.Id == profile.Id).ExecuteUpdateAsync(x => x.SetProperty(u => u.PremiumExpiresAt, expired));
+        }
+        Assert.Equal("premium_required", await ErrorCodeAsync(await client.GetAsync(report), HttpStatusCode.Forbidden));
+        Assert.False((await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"))).Premium.Active);
+
+        var revoked = await PostAsync<PremiumStatus>(client, "billing/dev/premium", new DevPremiumRequest(false));
+        Assert.Equal(new PremiumStatus(false, null, null, false), revoked);
+        Assert.Equal("premium_required", await ErrorCodeAsync(await client.GetAsync(report), HttpStatusCode.Forbidden));
+        using (var anonymous = fixture.CreateClient(NextAddress()))
+            Assert.Equal(HttpStatusCode.Unauthorized,
+                (await anonymous.PostAsJsonAsync("api/v1/billing/dev/premium", new DevPremiumRequest(true), Json)).StatusCode);
+
+        // Outside Development the grant does not exist.
+        await using var staging = fixture.App.WithWebHostBuilder(builder => builder.UseEnvironment("Staging"));
+        using var stagingClient = staging.CreateClient(new WebApplicationFactoryClientOptions { BaseAddress = new Uri("https://localhost") });
+        stagingClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.AccessToken);
+        Assert.Equal(HttpStatusCode.OK, (await stagingClient.GetAsync("api/v1/users/me")).StatusCode);
+        Assert.Equal("not_found", await ErrorCodeAsync(
+            await stagingClient.PostAsJsonAsync("api/v1/billing/dev/premium", new DevPremiumRequest(true), Json), HttpStatusCode.NotFound));
+        Assert.False((await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"))).Premium.Active);
+    }
+
+    [Fact]
+    public async Task RevenueCatWebhookAuthenticatesAndAppliesEventsInOrderOnce()
+    {
+        using var alice = fixture.CreateClient(NextAddress());
+        using var bob = fixture.CreateClient(NextAddress());
+        using var hook = fixture.CreateClient(NextAddress());
+        await LoginNewAsync(alice, Guid.NewGuid());
+        await LoginNewAsync(bob, Guid.NewGuid());
+        var aliceId = (await ReadAsync<Profile>(await alice.GetAsync("api/v1/users/me"))).Id;
+        var bobId = (await ReadAsync<Profile>(await bob.GetAsync("api/v1/users/me"))).Id;
+        var settings = fixture.App.Services.GetRequiredService<BillingSettings>();
+        var now = fixture.Clock.GetUtcNow();
+        var origin = now.AddHours(-1);
+        long At(int seconds) => origin.AddSeconds(seconds).ToUnixTimeMilliseconds();
+        var expires = new DateTimeOffset(now.AddDays(30).UtcDateTime.Date, TimeSpan.Zero);
+
+        async Task<HttpResponseMessage> Send(object body, string? authorization = ApiFixture.WebhookAuthorization)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "api/v1/billing/revenuecat/webhook")
+            {
+                Content = JsonContent.Create(body)
+            };
+            if (authorization is not null)
+                request.Headers.TryAddWithoutValidation("Authorization", authorization);
+            return await hook.SendAsync(request);
+        }
+        async Task<WebhookOutcome> Deliver(object body) => (await ReadAsync<WebhookResult>(await Send(body))).Outcome;
+        object Event(string id, string type, long at, string? user = null, long? expiresAt = null, string[]? entitlements = null,
+            string product = "monthly", string[]? aliases = null, string[]? from = null, string[]? to = null) => new
+        {
+            api_version = "1.0",
+            @event = new
+            {
+                id, type, app_user_id = user ?? aliceId.ToString(), original_app_user_id = user ?? aliceId.ToString(),
+                aliases = aliases ?? [user ?? aliceId.ToString()], entitlement_ids = entitlements ?? ["premium"], product_id = product,
+                expiration_at_ms = expiresAt, event_timestamp_ms = at, environment = "SANDBOX",
+                transferred_from = from, transferred_to = to, store = "APP_STORE"
+            }
+        };
+        async Task<PremiumStatus> Premium(HttpClient client) => (await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"))).Premium;
+        var purchase = Event("evt-" + Guid.NewGuid(), "INITIAL_PURCHASE", At(10), "$RCAnonymousID:abc", expires.ToUnixTimeMilliseconds(),
+            aliases: ["$RCAnonymousID:abc", aliceId.ToString()]);
+
+        // Authentication: the header must equal the configured value exactly.
+        Assert.Equal("unauthorized", await ErrorCodeAsync(await Send(purchase, null), HttpStatusCode.Unauthorized));
+        Assert.Equal("unauthorized", await ErrorCodeAsync(await Send(purchase, "Bearer wrong"), HttpStatusCode.Unauthorized));
+        Assert.Equal("unauthorized", await ErrorCodeAsync(await Send(purchase, ApiFixture.WebhookAuthorization + "x"), HttpStatusCode.Unauthorized));
+        Assert.Equal("validation_error", await ErrorCodeAsync(await Send(new { hello = "world" }), HttpStatusCode.BadRequest));
+        Assert.Equal("validation_error", await ErrorCodeAsync(await Send(new { @event = new { type = "RENEWAL" } }), HttpStatusCode.BadRequest));
+        Assert.False((await Premium(alice)).Active);
+
+        // Acknowledged without changes: test events, anonymous or unknown users, other entitlements, billing issues.
+        Assert.Equal(WebhookOutcome.Ignored, await Deliver(Event("evt-" + Guid.NewGuid(), "TEST", At(1), "$RCAnonymousID:test")));
+        Assert.Equal(WebhookOutcome.Ignored, await Deliver(Event("evt-" + Guid.NewGuid(), "INITIAL_PURCHASE", At(2), "$RCAnonymousID:x",
+            expires.ToUnixTimeMilliseconds())));
+        Assert.Equal(WebhookOutcome.Ignored, await Deliver(Event("evt-" + Guid.NewGuid(), "INITIAL_PURCHASE", At(3), Guid.NewGuid().ToString(),
+            expires.ToUnixTimeMilliseconds())));
+        Assert.Equal(WebhookOutcome.Ignored, await Deliver(Event("evt-" + Guid.NewGuid(), "INITIAL_PURCHASE", At(4),
+            expiresAt: expires.ToUnixTimeMilliseconds(), entitlements: ["pro"])));
+        Assert.False((await Premium(alice)).Active);
+
+        // The purchase is found through the aliases; a repeated delivery is a no-op even with another body.
+        Assert.Equal(WebhookOutcome.Applied, await Deliver(purchase));
+        Assert.Equal(new PremiumStatus(true, expires, "monthly", true), await Premium(alice));
+        var duplicateId = JsonSerializer.SerializeToElement(purchase).GetProperty("event").GetProperty("id").GetString()!;
+        Assert.Equal(WebhookOutcome.Duplicate, await Deliver(purchase));
+        Assert.Equal(WebhookOutcome.Duplicate, await Deliver(Event(duplicateId, "EXPIRATION", At(100), expiresAt: At(100))));
+        Assert.True((await Premium(alice)).Active);
+        Assert.Equal(HttpStatusCode.OK, (await alice.GetAsync(
+            $"api/v1/analytics/report?from={DateOnly.FromDateTime(now.UtcDateTime):yyyy-MM-dd}&to={DateOnly.FromDateTime(now.UtcDateTime):yyyy-MM-dd}&timeZone=UTC")).StatusCode);
+
+        // Ordering: an event older than the last applied one changes nothing.
+        Assert.Equal(WebhookOutcome.Applied, await Deliver(Event("evt-" + Guid.NewGuid(), "CANCELLATION", At(20), expiresAt: expires.ToUnixTimeMilliseconds())));
+        Assert.Equal(new PremiumStatus(true, expires, "monthly", false), await Premium(alice));
+        Assert.Equal(WebhookOutcome.Stale, await Deliver(Event("evt-" + Guid.NewGuid(), "RENEWAL", At(15), expiresAt: expires.AddDays(30).ToUnixTimeMilliseconds())));
+        Assert.Equal(WebhookOutcome.Ignored, await Deliver(Event("evt-" + Guid.NewGuid(), "BILLING_ISSUE", At(25))));
+        Assert.Equal(new PremiumStatus(true, expires, "monthly", false), await Premium(alice));
+
+        Assert.Equal(WebhookOutcome.Applied, await Deliver(Event("evt-" + Guid.NewGuid(), "EXPIRATION", At(30), expiresAt: At(30))));
+        Assert.Equal(new PremiumStatus(false, DateTimeOffset.FromUnixTimeMilliseconds(At(30)), "monthly", false), await Premium(alice));
+        Assert.Equal(WebhookOutcome.Applied, await Deliver(Event("evt-" + Guid.NewGuid(), "UNCANCELLATION", At(40),
+            expiresAt: expires.ToUnixTimeMilliseconds(), product: "yearly")));
+        Assert.Equal(new PremiumStatus(true, expires, "yearly", true), await Premium(alice));
+
+        // Transfer: the sender loses premium and the receiver gets it.
+        Assert.Equal(WebhookOutcome.Applied, await Deliver(Event("evt-" + Guid.NewGuid(), "TRANSFER", At(50), "$RCAnonymousID:t",
+            entitlements: [], from: [aliceId.ToString(), "$RCAnonymousID:t"], to: [bobId.ToString()])));
+        Assert.Equal(new PremiumStatus(false, null, null, false), await Premium(alice));
+        Assert.Equal(new PremiumStatus(true, expires, "yearly", true), await Premium(bob));
+
+        // With a secret key the subscriber is read from the REST API instead of the payload; on failure the payload is used.
+        settings.SecretApiKey = "sk_integration";
+        try
+        {
+            var later = new DateTimeOffset(now.AddDays(90).UtcDateTime.Date, TimeSpan.Zero);
+            fixture.RevenueCat.Set(bobId, later, "yearly", unsubscribed: true);
+            Assert.Equal(WebhookOutcome.Applied, await Deliver(Event("evt-" + Guid.NewGuid(), "RENEWAL", At(60), bobId.ToString(),
+                expires.ToUnixTimeMilliseconds())));
+            Assert.Equal(new PremiumStatus(true, later, "yearly", false), await Premium(bob));
+            Assert.Contains($"Bearer sk_integration https://api.revenuecat.com/v1/subscribers/{bobId}", fixture.RevenueCat.Requests);
+
+            fixture.RevenueCat.Remove(aliceId);
+            Assert.Equal(WebhookOutcome.Applied, await Deliver(Event("evt-" + Guid.NewGuid(), "NON_RENEWING_PURCHASE", At(70),
+                product: "lifetime")));
+            Assert.Equal(new PremiumStatus(true, PremiumRules.Lifetime, "lifetime", false), await Premium(alice));
+
+            // Refresh reads the caller; an unreachable RevenueCat is 503 billing_unavailable.
+            Assert.Equal("billing_unavailable", await ErrorCodeAsync(
+                await alice.PostAsJsonAsync("api/v1/billing/refresh", new { }, Json), HttpStatusCode.ServiceUnavailable));
+            fixture.RevenueCat.SetNone(aliceId);
+            Assert.Equal(new PremiumStatus(false, null, null, false), await PostAsync<PremiumStatus>(alice, "billing/refresh", new { }));
+            // The refresh reflects everything up to now, so a delayed older event is ignored.
+            Assert.Equal(WebhookOutcome.Stale, await Deliver(Event("evt-" + Guid.NewGuid(), "RENEWAL", At(80),
+                expiresAt: expires.ToUnixTimeMilliseconds())));
+            Assert.False((await Premium(alice)).Active);
+        }
+        finally
+        {
+            settings.SecretApiKey = "";
+        }
+
+        // Without a configured authorization the endpoint does not exist.
+        settings.WebhookAuthorization = "";
+        try
+        {
+            Assert.Equal("not_found", await ErrorCodeAsync(await Send(purchase), HttpStatusCode.NotFound));
+        }
+        finally
+        {
+            settings.WebhookAuthorization = ApiFixture.WebhookAuthorization;
+        }
+
+        // Maintenance prunes old event ids only.
+        var oldId = "evt-old-" + Guid.NewGuid();
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            Assert.True(await db.RevenueCatEvents.AnyAsync(x => x.Id == duplicateId));
+            db.RevenueCatEvents.Add(new RevenueCatEvent { Id = oldId, ReceivedAt = now - MaintenanceService.WebhookEventRetention - TimeSpan.FromHours(1) });
+            await db.SaveChangesAsync();
+        }
+        var result = await fixture.App.Services.GetRequiredService<MaintenanceService>().RunAsync(CancellationToken.None);
+        Assert.True(result.WebhookEvents >= 1, result.ToString());
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            Assert.False(await db.RevenueCatEvents.AnyAsync(x => x.Id == oldId));
+            Assert.True(await db.RevenueCatEvents.AnyAsync(x => x.Id == duplicateId));
+        }
     }
 
     private static async Task<string?> ErrorCodeAsync(HttpResponseMessage response, HttpStatusCode expected)

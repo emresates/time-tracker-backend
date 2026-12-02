@@ -35,7 +35,7 @@ public sealed record UpdateProfileRequest(
 
 public sealed record Profile(Guid Id, string Email, string Username, string DisplayName, string? AvatarUrl,
     bool EmailVerified, string TimeZone, string Language, DayOfWeek WeekStartDay, DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt, PremiumStatus Premium);
 public sealed record TokenPair(string AccessToken, string RefreshToken, DateTimeOffset AccessTokenExpiresAt,
     DateTimeOffset RefreshTokenExpiresAt, Guid SessionId);
 public sealed record SessionView(Guid Id, Guid DeviceId, string DeviceName, DateTimeOffset CreatedAt,

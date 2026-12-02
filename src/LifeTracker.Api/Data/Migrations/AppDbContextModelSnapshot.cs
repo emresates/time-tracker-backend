@@ -222,6 +222,67 @@ namespace LifeTracker.Api.Data.Migrations
                     b.ToTable("EmailOutbox", (string)null);
                 });
 
+            modelBuilder.Entity("LifeTracker.Api.Models.Goal", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("CategoryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Color")
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("IsArchived")
+                        .HasColumnType("boolean");
+
+                    b.Property<int>("Period")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("ProjectId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("TargetMinutes")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
+
+                    b.HasKey("Id");
+
+                    b.HasAlternateKey("UserId", "Id");
+
+                    b.HasIndex("UserId", "CategoryId");
+
+                    b.HasIndex("UserId", "ProjectId");
+
+                    b.ToTable("Goals", t =>
+                        {
+                            t.HasCheckConstraint("CK_Goals_Link", "\"CategoryId\" IS NULL OR \"ProjectId\" IS NULL");
+
+                            t.HasCheckConstraint("CK_Goals_Target", "\"TargetMinutes\" >= 1 AND \"TargetMinutes\" <= CASE WHEN \"Period\" = 0 THEN 1440 ELSE 10080 END");
+                        });
+                });
+
             modelBuilder.Entity("LifeTracker.Api.Models.MutationReceipt", b =>
                 {
                     b.Property<Guid>("UserId")
@@ -551,6 +612,11 @@ namespace LifeTracker.Api.Data.Migrations
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("Currency")
+                        .HasMaxLength(3)
+                        .HasColumnType("character(3)")
+                        .IsFixedLength();
+
                     b.Property<DateTimeOffset?>("DeletedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -563,6 +629,10 @@ namespace LifeTracker.Api.Data.Migrations
 
                     b.Property<long?>("EstimatedDurationSeconds")
                         .HasColumnType("bigint");
+
+                    b.Property<decimal?>("HourlyRate")
+                        .HasPrecision(12, 2)
+                        .HasColumnType("numeric(12,2)");
 
                     b.Property<string>("Icon")
                         .HasMaxLength(80)
@@ -599,7 +669,10 @@ namespace LifeTracker.Api.Data.Migrations
 
                     b.HasIndex("UserId", "CategoryId");
 
-                    b.ToTable("Projects");
+                    b.ToTable("Projects", t =>
+                        {
+                            t.HasCheckConstraint("CK_Projects_HourlyRate", "\"HourlyRate\" IS NULL OR (\"HourlyRate\" BETWEEN 0 AND 1000000 AND \"Currency\" IS NOT NULL)");
+                        });
                 });
 
             modelBuilder.Entity("LifeTracker.Api.Models.ProjectTask", b =>
@@ -693,6 +766,22 @@ namespace LifeTracker.Api.Data.Migrations
                     b.HasIndex("SessionId");
 
                     b.ToTable("RefreshTokens");
+                });
+
+            modelBuilder.Entity("LifeTracker.Api.Models.RevenueCatEvent", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<DateTimeOffset>("ReceivedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ReceivedAt");
+
+                    b.ToTable("RevenueCatEvents");
                 });
 
             modelBuilder.Entity("LifeTracker.Api.Models.Session", b =>
@@ -968,6 +1057,19 @@ namespace LifeTracker.Api.Data.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<DateTimeOffset?>("PremiumEventAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("PremiumExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("PremiumProductId")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<bool>("PremiumWillRenew")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("TimeZone")
                         .IsRequired()
                         .HasMaxLength(100)
@@ -1072,6 +1174,27 @@ namespace LifeTracker.Api.Data.Migrations
                         });
 
                     b.Navigation("Blocks");
+                });
+
+            modelBuilder.Entity("LifeTracker.Api.Models.Goal", b =>
+                {
+                    b.HasOne("LifeTracker.Api.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("LifeTracker.Api.Models.Category", null)
+                        .WithMany()
+                        .HasForeignKey("UserId", "CategoryId")
+                        .HasPrincipalKey("UserId", "Id")
+                        .OnDelete(DeleteBehavior.NoAction);
+
+                    b.HasOne("LifeTracker.Api.Models.Project", null)
+                        .WithMany()
+                        .HasForeignKey("UserId", "ProjectId")
+                        .HasPrincipalKey("UserId", "Id")
+                        .OnDelete(DeleteBehavior.NoAction);
                 });
 
             modelBuilder.Entity("LifeTracker.Api.Models.MutationReceipt", b =>
