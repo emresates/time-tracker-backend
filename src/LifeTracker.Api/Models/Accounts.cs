@@ -53,3 +53,37 @@ public sealed class AccountToken
     public DateTimeOffset ExpiresAt { get; set; }
     public DateTimeOffset? RedeemedAt { get; set; }
 }
+
+/// <summary>
+/// Per-address counter for <see cref="Authentication.AccountThrottle"/>, keyed by a SHA-256 hash of the normalized email
+/// so the table never stores addresses. <see cref="ExpiresAt"/> is when the row stops affecting any decision (window over
+/// and no lockout); maintenance deletes it after that.
+/// </summary>
+public sealed class AccountThrottleEntry
+{
+    public int Scope { get; set; }
+    public required string KeyHash { get; set; }
+    public DateTimeOffset WindowStart { get; set; }
+    public int Count { get; set; }
+    public DateTimeOffset? LockedUntil { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
+}
+
+/// <summary>
+/// Durable account email. <see cref="Body"/> holds the account link, which contains a raw token, so it is cleared as soon
+/// as the message is sent, fails permanently or outlives the token (<see cref="ExpiresAt"/>).
+/// </summary>
+public sealed class EmailOutboxMessage
+{
+    public Guid Id { get; set; } = Guid.CreateVersion7();
+    public required string Recipient { get; set; }
+    public AccountTokenPurpose Purpose { get; set; }
+    public string? Body { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
+    public int Attempts { get; set; }
+    public DateTimeOffset NextAttemptAt { get; set; }
+    public DateTimeOffset? SentAt { get; set; }
+    public DateTimeOffset? FailedAt { get; set; }
+    public string? LastError { get; set; }
+}

@@ -1,7 +1,8 @@
 using System.Net;
 using System.Net.Mail;
-using System.Threading.Channels;
+using LifeTracker.Api.Data;
 using LifeTracker.Api.Models;
+using Microsoft.EntityFrameworkCore;
 
 namespace LifeTracker.Api.Authentication;
 
@@ -41,69 +42,176 @@ public interface IEmailTransport
 }
 
 /// <summary>
-/// Builds account emails and hands them to <see cref="EmailQueue"/>. Requests never wait for SMTP, so the response time
-/// of register, forgot-password and request-verification does not reveal whether a message was sent.
+/// Builds account emails as <see cref="EmailOutboxMessage"/> rows. Callers add the row to the same DbContext (and
+/// transaction) that creates the account token, so a token is never committed without its mail, then call
+/// <see cref="Notify"/> after commit. Requests never wait for SMTP, so the response time of register, forgot-password and
+/// request-verification does not reveal whether a message was sent.
 /// </summary>
-public sealed class AccountEmail(IConfiguration config, IHostEnvironment environment, EmailQueue queue, ILogger<AccountEmail> logger)
+public sealed class AccountEmail(IConfiguration config, IHostEnvironment environment, EmailOutboxSignal signal)
 {
     private readonly EmailSettings? settings = EmailSettings.Read(config, environment.IsDevelopment());
 
     public bool Enabled => settings is not null;
 
-    public void Enqueue(string address, AccountTokenPurpose purpose, string token)
+    public void Add(AppDbContext db, string address, AccountTokenPurpose purpose, string token, DateTimeOffset now,
+        DateTimeOffset tokenExpiresAt)
     {
         if (settings is null)
             return;
 
-        var verify = purpose == AccountTokenPurpose.VerifyEmail;
-        var path = verify ? EmailSettings.VerifyEmailPath : EmailSettings.ResetPasswordPath;
+        var path = purpose == AccountTokenPurpose.VerifyEmail ? EmailSettings.VerifyEmailPath : EmailSettings.ResetPasswordPath;
         // The token travels in the fragment, which browsers do not send to servers, so it stays out of access logs.
         var link = settings.BaseUrl.AbsoluteUri.TrimEnd('/') + "/" + path + "#token=" + token;
-        var email = new OutgoingEmail(address,
-            verify ? "Verify your LifeTracker email" : "Reset your LifeTracker password", link, purpose);
-        if (!queue.TryEnqueue(email))
-            logger.LogWarning("Account email queue is full; dropped a message for purpose {Purpose}.", purpose);
+        db.EmailOutbox.Add(new EmailOutboxMessage
+        {
+            Recipient = address, Purpose = purpose, Body = link, CreatedAt = now, NextAttemptAt = now,
+            // A mail that cannot be delivered before its token expires is useless; it is dropped instead of retried.
+            ExpiresAt = tokenExpiresAt
+        });
     }
+
+    /// <summary>Wakes this instance's dispatcher; other instances pick the row up on their next poll.</summary>
+    public void Notify() => signal.Notify();
+
+    public static string Subject(AccountTokenPurpose purpose) => purpose == AccountTokenPurpose.VerifyEmail
+        ? "Verify your LifeTracker email"
+        : "Reset your LifeTracker password";
 }
 
-public sealed class EmailQueue
+/// <summary>In-process wake-up for <see cref="EmailDispatcher"/>, so new mail goes out without waiting for the next poll.</summary>
+public sealed class EmailOutboxSignal
 {
-    public const int Capacity = 1_000;
+    private readonly SemaphoreSlim semaphore = new(0, 1);
 
-    private readonly Channel<OutgoingEmail> channel = Channel.CreateBounded<OutgoingEmail>(
-        new BoundedChannelOptions(Capacity) { SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite });
+    public void Notify()
+    {
+        try
+        {
+            semaphore.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // Already signalled; the dispatcher drains every due row when it wakes.
+        }
+    }
 
-    public bool TryEnqueue(OutgoingEmail email) => channel.Writer.TryWrite(email);
-
-    public IAsyncEnumerable<OutgoingEmail> ReadAllAsync(CancellationToken ct) => channel.Reader.ReadAllAsync(ct);
+    public Task<bool> WaitAsync(TimeSpan timeout, CancellationToken ct) => semaphore.WaitAsync(timeout, ct);
 }
 
 /// <summary>
-/// Sends queued account emails one at a time. Messages still queued at shutdown are lost; users can request a new link.
+/// Sends rows from the <c>EmailOutbox</c> table. Rows are claimed with <c>FOR UPDATE SKIP LOCKED</c> and a lease
+/// (<see cref="Lease"/>), so several instances never send the same row concurrently and a row claimed by a crashed
+/// instance is retried after the lease. Failures retry with exponential backoff up to <see cref="MaxAttempts"/>, then the
+/// row is marked failed. The link (which holds a raw token) is cleared once a row is sent, failed or past its token's
+/// expiry; maintenance deletes rows after <see cref="Retention"/>. Delivery is at least once: a crash between SMTP
+/// acceptance and the status update resends the message.
 /// </summary>
-public sealed class EmailDispatcher(EmailQueue queue, IEmailTransport transport, ILogger<EmailDispatcher> logger)
-    : BackgroundService
+public sealed class EmailDispatcher(IServiceScopeFactory scopes, IEmailTransport transport, EmailOutboxSignal signal,
+    TimeProvider clock, ILogger<EmailDispatcher> logger) : BackgroundService
 {
+    public const int MaxAttempts = 5;
+    public const int BatchSize = 20;
+    public static readonly TimeSpan Lease = TimeSpan.FromMinutes(2);
+    public static readonly TimeSpan FirstRetry = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan Retention = TimeSpan.FromDays(7);
+    private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(15);
+    private const int MaxErrorLength = 500;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
         {
-            await foreach (var email in queue.ReadAllAsync(stoppingToken))
+            while (!stoppingToken.IsCancellationRequested)
             {
+                int processed;
                 try
                 {
-                    await transport.SendAsync(email, stoppingToken);
+                    processed = await DispatchAsync(stoppingToken);
                 }
                 catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
                 {
-                    logger.LogWarning(ex, "Account email delivery failed for purpose {Purpose}.", email.Purpose);
+                    logger.LogWarning(ex, "Account email dispatch failed.");
+                    processed = 0;
                 }
+                if (processed < BatchSize)
+                    await signal.WaitAsync(PollInterval, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
         }
     }
+
+    /// <summary>Expires stale rows, then claims and sends one batch of due rows. Returns the number of rows claimed.</summary>
+    public async Task<int> DispatchAsync(CancellationToken ct)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var now = clock.GetUtcNow();
+        await db.EmailOutbox.Where(x => x.SentAt == null && x.FailedAt == null && x.ExpiresAt <= now)
+            .ExecuteUpdateAsync(x => x.SetProperty(m => m.FailedAt, now).SetProperty(m => m.Body, (string?)null)
+                .SetProperty(m => m.LastError, "Expired before delivery."), ct);
+
+        var leaseEnd = now + Lease;
+        var claimed = await db.EmailOutbox.FromSql($"""
+            UPDATE "EmailOutbox" SET "Attempts" = "Attempts" + 1, "NextAttemptAt" = {leaseEnd}
+            WHERE "Id" IN (
+                SELECT "Id" FROM "EmailOutbox"
+                WHERE "SentAt" IS NULL AND "FailedAt" IS NULL AND "NextAttemptAt" <= {now} AND "ExpiresAt" > {now}
+                ORDER BY "NextAttemptAt"
+                LIMIT {BatchSize}
+                FOR UPDATE SKIP LOCKED)
+            RETURNING *
+            """).AsNoTracking().ToListAsync(ct);
+
+        foreach (var message in claimed.OrderBy(x => x.CreatedAt).ThenBy(x => x.Id))
+            await SendAsync(db, message, ct);
+        return claimed.Count;
+    }
+
+    private async Task SendAsync(AppDbContext db, EmailOutboxMessage message, CancellationToken ct)
+    {
+        string error;
+        try
+        {
+            if (message.Body is null)
+                throw new InvalidOperationException("The message has no body.");
+            await transport.SendAsync(new OutgoingEmail(message.Recipient, AccountEmail.Subject(message.Purpose), message.Body,
+                message.Purpose), ct);
+            var sentAt = clock.GetUtcNow();
+            // Status updates must not be skipped on shutdown: a sent row left claimed would be resent after the lease.
+            await db.EmailOutbox.Where(x => x.Id == message.Id).ExecuteUpdateAsync(x => x
+                .SetProperty(m => m.SentAt, sentAt).SetProperty(m => m.Body, (string?)null)
+                .SetProperty(m => m.LastError, (string?)null), CancellationToken.None);
+            return;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            error = ex.GetType().Name + ": " + ex.Message;
+            if (error.Length > MaxErrorLength)
+                error = error[..MaxErrorLength];
+        }
+
+        var now = clock.GetUtcNow();
+        if (message.Attempts >= MaxAttempts || message.Body is null)
+        {
+            logger.LogWarning("Account email for purpose {Purpose} failed permanently after {Attempts} attempts.",
+                message.Purpose, message.Attempts);
+            await db.EmailOutbox.Where(x => x.Id == message.Id).ExecuteUpdateAsync(x => x
+                .SetProperty(m => m.FailedAt, now).SetProperty(m => m.Body, (string?)null)
+                .SetProperty(m => m.LastError, error), CancellationToken.None);
+            return;
+        }
+
+        var retryAt = now + Backoff(message.Attempts);
+        logger.LogWarning("Account email delivery for purpose {Purpose} failed (attempt {Attempts}); retrying at {RetryAt}.",
+            message.Purpose, message.Attempts, retryAt);
+        await db.EmailOutbox.Where(x => x.Id == message.Id).ExecuteUpdateAsync(x => x
+            .SetProperty(m => m.NextAttemptAt, retryAt).SetProperty(m => m.LastError, error), CancellationToken.None);
+    }
+
+    /// <summary>30 s, 1 min, 2 min, 4 min... after the given number of attempts; well inside the 30-minute reset token.</summary>
+    public static TimeSpan Backoff(int attempts) => FirstRetry * Math.Pow(2, Math.Max(0, attempts - 1));
 }
 
 public sealed class SmtpEmailTransport(IConfiguration config, IHostEnvironment environment) : IEmailTransport

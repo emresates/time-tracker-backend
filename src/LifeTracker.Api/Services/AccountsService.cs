@@ -21,7 +21,7 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
     public async Task RegisterAsync(RegisterRequest request, CancellationToken ct)
     {
         var normalized = Normalize(request.Email);
-        throttle.Acquire(AccountAction.Register, normalized);
+        await throttle.AcquireAsync(AccountAction.Register, normalized, ct);
         if (await db.Users.AnyAsync(x => x.NormalizedEmail == normalized, ct))
         {
             hasher.HashPassword(DummyUser, request.Password);
@@ -37,7 +37,8 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
         user.PasswordHash = hasher.HashPassword(user, request.Password);
         db.Users.Add(user);
         db.UserSettings.Add(new UserSettings { UserId = user.Id });
-        var secret = email.Enabled ? AddAccountToken(user.Id, AccountTokenPurpose.VerifyEmail, now) : null;
+        if (email.Enabled)
+            AddAccountToken(user.Id, user.Email, AccountTokenPurpose.VerifyEmail, now);
         try
         {
             await db.SaveChangesAsync(ct);
@@ -47,8 +48,8 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
         {
             return;
         }
-        if (secret is not null)
-            email.Enqueue(user.Email, AccountTokenPurpose.VerifyEmail, secret);
+        if (email.Enabled)
+            email.Notify();
     }
 
     public async Task<TokenPair> LoginAsync(LoginRequest request, CancellationToken ct)
@@ -57,12 +58,12 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
             throw ApiException.Invalid("DeviceId must be a non-empty UUID.");
 
         var normalized = Normalize(request.Email);
-        throttle.Acquire(AccountAction.Login, normalized);
+        await throttle.AcquireAsync(AccountAction.Login, normalized, ct);
         var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.NormalizedEmail == normalized, ct);
         if (user is null)
         {
             hasher.VerifyHashedPassword(DummyUser, DummyHash, request.Password);
-            throttle.LoginFailed(normalized);
+            await throttle.LoginFailedAsync(normalized, CancellationToken.None);
             throw ApiException.Unauthorized();
         }
 
@@ -71,7 +72,7 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
         var verification = hasher.VerifyHashedPassword(user, user.PasswordHash, request.Password);
         if (verification == PasswordVerificationResult.Failed)
         {
-            throttle.LoginFailed(normalized);
+            await throttle.LoginFailedAsync(normalized, CancellationToken.None);
             throw ApiException.Unauthorized();
         }
         var now = clock.GetUtcNow();
@@ -91,7 +92,7 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
         var pair = Rotate(session, now);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        throttle.LoginSucceeded(normalized);
+        await throttle.LoginSucceededAsync(normalized, CancellationToken.None);
         return pair;
     }
 
@@ -161,8 +162,8 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
     public async Task RequestEmailAsync(string address, AccountTokenPurpose purpose, CancellationToken ct)
     {
         var normalized = Normalize(address);
-        throttle.Acquire(purpose == AccountTokenPurpose.VerifyEmail ? AccountAction.VerifyEmail : AccountAction.ResetPassword,
-            normalized);
+        await throttle.AcquireAsync(
+            purpose == AccountTokenPurpose.VerifyEmail ? AccountAction.VerifyEmail : AccountAction.ResetPassword, normalized, ct);
         if (!email.Enabled)
             return;
 
@@ -181,10 +182,10 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
         if (previous > Expiry(purpose, now).AddMinutes(-1))
             return;
 
-        var secret = AddAccountToken(user.Id, purpose, now);
+        AddAccountToken(user.Id, user.Email, purpose, now);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        email.Enqueue(user.Email, purpose, secret);
+        email.Notify();
     }
 
     public async Task RedeemEmailAsync(string token, AccountTokenPurpose purpose, string? password, CancellationToken ct)
@@ -283,14 +284,16 @@ public sealed class AccountsService(AppDbContext db, TimeProvider clock, IPasswo
         return tokens.Issue(session, now, secret);
     }
 
-    private string AddAccountToken(Guid userId, AccountTokenPurpose purpose, DateTimeOffset now)
+    // The token and its outbox mail are saved by the same SaveChanges, so neither is committed without the other.
+    private void AddAccountToken(Guid userId, string address, AccountTokenPurpose purpose, DateTimeOffset now)
     {
         var secret = TokenIssuer.NewSecret();
+        var expiresAt = Expiry(purpose, now);
         db.AccountTokens.Add(new AccountToken
         {
-            UserId = userId, Purpose = purpose, Hash = TokenIssuer.Hash(secret), ExpiresAt = Expiry(purpose, now)
+            UserId = userId, Purpose = purpose, Hash = TokenIssuer.Hash(secret), ExpiresAt = expiresAt
         });
-        return secret;
+        email.Add(db, address, purpose, secret, now, expiresAt);
     }
 
     private static DateTimeOffset Expiry(AccountTokenPurpose purpose, DateTimeOffset now) =>

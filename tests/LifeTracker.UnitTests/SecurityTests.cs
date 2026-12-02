@@ -56,43 +56,22 @@ public sealed class SecurityTests
     }
 
     [Fact]
-    public void FailedLoginsLockTheAddressUntilTheLockoutEnds()
+    public void ThrottleKeysAreHashesOfTheNormalizedAddress()
     {
-        var clock = new ManualClock();
-        var throttle = new AccountThrottle(clock);
-        for (var i = 0; i < AccountThrottle.MaxFailedLogins; i++)
-        {
-            throttle.Acquire(AccountAction.Login, "A@EXAMPLE.COM");
-            throttle.LoginFailed("A@EXAMPLE.COM");
-        }
-        Assert.Equal(429, Assert.Throws<ApiException>(() => throttle.Acquire(AccountAction.Login, "A@EXAMPLE.COM")).Status);
-        throttle.Acquire(AccountAction.Login, "B@EXAMPLE.COM");
-        clock.Now += AccountThrottle.Lockout;
-        throttle.Acquire(AccountAction.Login, "A@EXAMPLE.COM");
-
-        for (var i = 0; i < AccountThrottle.MaxFailedLogins - 1; i++)
-            throttle.LoginFailed("A@EXAMPLE.COM");
-        throttle.LoginSucceeded("A@EXAMPLE.COM");
-        throttle.LoginFailed("A@EXAMPLE.COM");
-        throttle.Acquire(AccountAction.Login, "A@EXAMPLE.COM");
+        var key = AccountThrottle.KeyHash("A@EXAMPLE.COM");
+        Assert.Matches("^[0-9A-F]{64}$", key);
+        Assert.Equal(key, AccountThrottle.KeyHash("A@EXAMPLE.COM"));
+        Assert.NotEqual(key, AccountThrottle.KeyHash("B@EXAMPLE.COM"));
+        Assert.DoesNotContain("EXAMPLE", key);
     }
 
     [Fact]
-    public void EmailRequestsAreLimitedPerAddressAndAction()
+    public void OutboxRetriesBackOffExponentiallyWithinTheResetTokenLifetime()
     {
-        var clock = new ManualClock();
-        var throttle = new AccountThrottle(clock);
-        for (var i = 0; i < AccountThrottle.MaxRequests; i++)
-            throttle.Acquire(AccountAction.ResetPassword, "A@EXAMPLE.COM");
-        Assert.Throws<ApiException>(() => throttle.Acquire(AccountAction.ResetPassword, "A@EXAMPLE.COM"));
-        throttle.Acquire(AccountAction.VerifyEmail, "A@EXAMPLE.COM");
-        clock.Now += AccountThrottle.Window;
-        throttle.Acquire(AccountAction.ResetPassword, "A@EXAMPLE.COM");
-    }
-
-    private sealed class ManualClock : TimeProvider
-    {
-        public DateTimeOffset Now { get; set; } = new(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
-        public override DateTimeOffset GetUtcNow() => Now;
+        Assert.Equal(TimeSpan.FromSeconds(30), EmailDispatcher.Backoff(1));
+        Assert.Equal(TimeSpan.FromSeconds(60), EmailDispatcher.Backoff(2));
+        Assert.Equal(TimeSpan.FromSeconds(120), EmailDispatcher.Backoff(3));
+        var total = Enumerable.Range(1, EmailDispatcher.MaxAttempts - 1).Aggregate(TimeSpan.Zero, (sum, i) => sum + EmailDispatcher.Backoff(i));
+        Assert.True(total < TimeSpan.FromMinutes(30));
     }
 }

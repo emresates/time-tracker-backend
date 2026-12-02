@@ -26,6 +26,8 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<DayTemplate> DayTemplates => Set<DayTemplate>();
     public DbSet<SyncChange> SyncChanges => Set<SyncChange>();
     public DbSet<MutationReceipt> MutationReceipts => Set<MutationReceipt>();
+    public DbSet<AccountThrottleEntry> AccountThrottles => Set<AccountThrottleEntry>();
+    public DbSet<EmailOutboxMessage> EmailOutbox => Set<EmailOutboxMessage>();
 
     protected override void OnModelCreating(ModelBuilder model)
     {
@@ -63,6 +65,23 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             e.Property(x => x.Hash).HasMaxLength(64);
             e.HasIndex(x => x.Hash).IsUnique();
             e.HasOne<User>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+        });
+        // Not tied to users: throttle rows exist for unknown addresses too.
+        model.Entity<AccountThrottleEntry>(e =>
+        {
+            e.ToTable("AccountThrottles");
+            e.HasKey(x => new { x.Scope, x.KeyHash });
+            e.Property(x => x.KeyHash).HasMaxLength(64);
+            e.HasIndex(x => x.ExpiresAt);
+        });
+        model.Entity<EmailOutboxMessage>(e =>
+        {
+            e.ToTable("EmailOutbox");
+            e.Property(x => x.Recipient).HasMaxLength(254);
+            e.Property(x => x.Body).HasMaxLength(2048);
+            e.Property(x => x.LastError).HasMaxLength(500);
+            e.HasIndex(x => x.NextAttemptAt).HasFilter("\"SentAt\" IS NULL AND \"FailedAt\" IS NULL");
+            e.HasIndex(x => x.CreatedAt);
         });
 
         var categories = Owned<Category>(model);
@@ -159,6 +178,9 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             e.HasKey(x => x.Cursor);
             e.Property(x => x.Cursor).UseIdentityAlwaysColumn();
             e.HasIndex(x => new { x.UserId, x.Cursor });
+            // Compaction looks up newer changes of the same entity and walks old changes by age.
+            e.HasIndex(x => new { x.UserId, x.EntityType, x.EntityId, x.Cursor });
+            e.HasIndex(x => x.CreatedAt);
             e.Property(x => x.EntityType).HasMaxLength(60);
             e.Property(x => x.Payload).HasColumnType("jsonb");
             e.HasOne<User>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
@@ -228,6 +250,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             EntityType = record.GetType().Name,
             Version = record.Version,
             Deleted = record.DeletedAt.HasValue,
+            CreatedAt = now,
             Payload = JsonSerializer.Serialize(record.DeletedAt.HasValue ? (object)new { record.Id, record.DeletedAt } : dto()!, ApiJson.Options)
         });
     }

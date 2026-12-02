@@ -130,6 +130,7 @@ public sealed class SyncChange
     public long Version { get; set; }
     public bool Deleted { get; set; }
     public required string Payload { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
 }
 
 public sealed class MutationReceipt

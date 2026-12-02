@@ -87,12 +87,21 @@ public sealed class ApiFixture : IAsyncLifetime
 public sealed class TestMailbox : IEmailTransport
 {
     private readonly ConcurrentDictionary<string, Channel<OutgoingEmail>> boxes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, int> failures = new(StringComparer.OrdinalIgnoreCase);
 
     public Task SendAsync(OutgoingEmail email, CancellationToken ct)
     {
+        while (failures.TryGetValue(email.To, out var remaining) && remaining > 0)
+            if (failures.TryUpdate(email.To, remaining - 1, remaining))
+                throw new InvalidOperationException("Simulated SMTP failure.");
         Box(email.To).Writer.TryWrite(email);
         return Task.CompletedTask;
     }
+
+    /// <summary>Makes the next <paramref name="count"/> deliveries to the address fail.</summary>
+    public void FailNext(string address, int count) => failures[address] = count;
+
+    public int Count(string address) => Box(address).Reader.Count;
 
     public async Task<OutgoingEmail> NextAsync(string address)
     {
@@ -548,6 +557,314 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
         Assert.Equal(AccountTokenPurpose.ResetPassword, reset.Purpose);
         Assert.StartsWith("https://links.example.com/reset-password#token=", reset.Body);
         Assert.True(fixture.Mail.IsEmpty(unknown));
+
+        // Mail goes through the outbox table; once sent, the stored link (a raw token) is cleared.
+        await EventuallyAsync(async () => (await OutboxAsync(email)).All(x => x.SentAt != null));
+        var rows = await OutboxAsync(email);
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, x => Assert.Null(x.Body));
+        Assert.Empty(await OutboxAsync(unknown));
+    }
+
+    [Fact]
+    public async Task OutboxRetriesFailedDeliveryAndDropsExpiredMail()
+    {
+        var email = NewEmail();
+        fixture.Mail.FailNext(email, 1);
+        using (var client = fixture.CreateClient(NextAddress()))
+            Assert.Equal(HttpStatusCode.Accepted, (await client.PostAsJsonAsync("api/v1/auth/register",
+                new RegisterRequest(email, Password, "tracker", "Tracker"), Json)).StatusCode);
+
+        // The first attempt fails: the row keeps its link and is scheduled for a backed-off retry.
+        await EventuallyAsync(async () => (await OutboxAsync(email)).SingleOrDefault()?.LastError is not null);
+        var failed = Assert.Single(await OutboxAsync(email));
+        Assert.Equal(1, failed.Attempts);
+        Assert.NotNull(failed.Body);
+        Assert.Null(failed.SentAt);
+        Assert.True(failed.NextAttemptAt > fixture.Clock.GetUtcNow());
+        Assert.True(fixture.Mail.IsEmpty(email));
+
+        fixture.Clock.Advance((long)EmailDispatcher.Backoff(1).TotalSeconds + 1);
+        fixture.App.Services.GetRequiredService<EmailOutboxSignal>().Notify();
+        var mail = await fixture.Mail.NextAsync(email);
+        Assert.Equal(AccountTokenPurpose.VerifyEmail, mail.Purpose);
+        Assert.StartsWith("https://links.example.com/verify-email#token=", mail.Body);
+        await EventuallyAsync(async () => (await OutboxAsync(email)).Single().SentAt is not null);
+        var sent = Assert.Single(await OutboxAsync(email));
+        Assert.Equal(2, sent.Attempts);
+        Assert.Null(sent.Body);
+        Assert.Null(sent.LastError);
+
+        // A row whose token has expired is dropped (link cleared) instead of sent; due rows are sent exactly once even when
+        // several dispatchers (instances) claim concurrently.
+        var now = fixture.Clock.GetUtcNow();
+        var stale = NewEmail();
+        var bulk = NewEmail();
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            db.EmailOutbox.Add(new EmailOutboxMessage
+            {
+                Recipient = stale, Purpose = AccountTokenPurpose.ResetPassword, Body = "https://links.example.com/reset-password#token=x",
+                CreatedAt = now.AddMinutes(-31), NextAttemptAt = now.AddMinutes(-31), ExpiresAt = now.AddMinutes(-1)
+            });
+            db.EmailOutbox.AddRange(Enumerable.Range(0, 30).Select(i => new EmailOutboxMessage
+            {
+                Recipient = bulk, Purpose = AccountTokenPurpose.ResetPassword, Body = $"https://links.example.com/reset-password#token={i}",
+                CreatedAt = now, NextAttemptAt = now, ExpiresAt = now.AddMinutes(30)
+            }));
+            await db.SaveChangesAsync();
+        }
+        var dispatcher = fixture.App.Services.GetRequiredService<EmailDispatcher>();
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => dispatcher.DispatchAsync(CancellationToken.None)));
+        await dispatcher.DispatchAsync(CancellationToken.None);
+        await EventuallyAsync(async () => (await OutboxAsync(bulk)).All(x => x.SentAt != null));
+        Assert.Equal(30, fixture.Mail.Count(bulk));
+        Assert.All(await OutboxAsync(bulk), x => Assert.Equal(1, x.Attempts));
+        var dropped = Assert.Single(await OutboxAsync(stale));
+        Assert.NotNull(dropped.FailedAt);
+        Assert.Null(dropped.Body);
+        Assert.Null(dropped.SentAt);
+        Assert.True(fixture.Mail.IsEmpty(stale));
+    }
+
+    [Fact]
+    public async Task AccountThrottleStateIsSharedThroughPostgres()
+    {
+        var clock = new ManualClock(fixture.Clock.GetUtcNow());
+        var scopes = fixture.App.Services.GetRequiredService<IServiceScopeFactory>();
+        // Two throttles over the same database behave like two API instances (or one instance before and after a restart).
+        var first = new AccountThrottle(scopes, clock);
+        var second = new AccountThrottle(scopes, clock);
+        var a = NewEmail().ToUpperInvariant();
+        var b = NewEmail().ToUpperInvariant();
+        var ct = CancellationToken.None;
+
+        for (var i = 0; i < AccountThrottle.MaxFailedLogins; i++)
+        {
+            await first.AcquireAsync(AccountAction.Login, a, ct);
+            await first.LoginFailedAsync(a, ct);
+        }
+        Assert.Equal(429, (await Assert.ThrowsAsync<ApiException>(() => second.AcquireAsync(AccountAction.Login, a, ct))).Status);
+        await second.AcquireAsync(AccountAction.Login, b, ct);
+        clock.Now += AccountThrottle.Lockout;
+        await second.AcquireAsync(AccountAction.Login, a, ct);
+
+        for (var i = 0; i < AccountThrottle.MaxFailedLogins - 1; i++)
+            await second.LoginFailedAsync(a, ct);
+        await first.LoginSucceededAsync(a, ct);
+        await second.LoginFailedAsync(a, ct);
+        await first.AcquireAsync(AccountAction.Login, a, ct);
+
+        // Concurrent requests for a new address: the UPSERT is atomic, so exactly the limit gets through.
+        var c = NewEmail().ToUpperInvariant();
+        var outcomes = await Task.WhenAll(Enumerable.Range(0, AccountThrottle.MaxRequests * 2).Select(async i =>
+        {
+            try
+            {
+                await (i % 2 == 0 ? first : second).AcquireAsync(AccountAction.ResetPassword, c, ct);
+                return true;
+            }
+            catch (ApiException ex) when (ex.Status == 429)
+            {
+                return false;
+            }
+        }));
+        Assert.Equal(AccountThrottle.MaxRequests, outcomes.Count(x => x));
+        await first.AcquireAsync(AccountAction.VerifyEmail, c, ct);
+        clock.Now += AccountThrottle.Window;
+        await second.AcquireAsync(AccountAction.ResetPassword, c, ct);
+
+        // Rows are keyed by a hash of the address, never the address itself.
+        await using var scope = fixture.App.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var keys = new[] { AccountThrottle.KeyHash(a), AccountThrottle.KeyHash(c) };
+        Assert.Equal(3, await db.AccountThrottles.CountAsync(x => keys.Contains(x.KeyHash)));
+        Assert.False(await db.AccountThrottles.AnyAsync(x => x.KeyHash.Contains("@")));
+    }
+
+    [Fact]
+    public async Task MaintenanceRemovesDeadSessionsTokensThrottlesAndOldOutboxRows()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        var live = await LoginNewAsync(client, Guid.NewGuid());
+        var profile = await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"));
+        var now = fixture.Clock.GetUtcNow();
+        var old = now - MaintenanceService.SessionRetention - TimeSpan.FromHours(1);
+        Session NewSession(DateTimeOffset expiresAt, DateTimeOffset? revokedAt) => new()
+        {
+            UserId = profile.Id, DeviceId = Guid.NewGuid(), DeviceName = "Old", CreatedAt = old.AddDays(-30),
+            ExpiresAt = expiresAt, RevokedAt = revokedAt
+        };
+        var revokedLongAgo = NewSession(now.AddDays(20), old);
+        var expiredLongAgo = NewSession(old, null);
+        var revokedRecently = NewSession(now.AddDays(20), now.AddDays(-1));
+        AccountToken NewToken(DateTimeOffset expiresAt, DateTimeOffset? redeemedAt) => new()
+        {
+            UserId = profile.Id, Hash = TokenIssuer.Hash(TokenIssuer.NewSecret()), Purpose = AccountTokenPurpose.ResetPassword,
+            ExpiresAt = expiresAt, RedeemedAt = redeemedAt
+        };
+        var redeemed = NewToken(now.AddMinutes(10), now.AddDays(-2));
+        var expired = NewToken(now.AddDays(-2), null);
+        var pending = NewToken(now.AddMinutes(10), null);
+        var deadThrottle = new AccountThrottleEntry { Scope = 1, KeyHash = TokenIssuer.Hash(NewEmail()), WindowStart = now.AddMinutes(-20), ExpiresAt = now.AddMinutes(-5) };
+        var liveThrottle = new AccountThrottleEntry { Scope = 1, KeyHash = TokenIssuer.Hash(NewEmail()), WindowStart = now, ExpiresAt = now.AddMinutes(15) };
+        EmailOutboxMessage NewMail(DateTimeOffset createdAt) => new()
+        {
+            Recipient = NewEmail(), Purpose = AccountTokenPurpose.VerifyEmail, CreatedAt = createdAt, NextAttemptAt = createdAt,
+            ExpiresAt = createdAt.AddHours(24), SentAt = createdAt
+        };
+        var oldMail = NewMail(now - EmailDispatcher.Retention - TimeSpan.FromHours(1));
+        var recentMail = NewMail(now.AddDays(-1));
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            db.Sessions.AddRange(revokedLongAgo, expiredLongAgo, revokedRecently);
+            db.RefreshTokens.Add(new RefreshToken { SessionId = revokedLongAgo.Id, Hash = TokenIssuer.Hash(TokenIssuer.NewSecret()) });
+            db.AccountTokens.AddRange(redeemed, expired, pending);
+            db.AccountThrottles.AddRange(deadThrottle, liveThrottle);
+            db.EmailOutbox.AddRange(oldMail, recentMail);
+            await db.SaveChangesAsync();
+        }
+
+        var result = await fixture.App.Services.GetRequiredService<MaintenanceService>().RunAsync(CancellationToken.None);
+        Assert.True(result.Sessions >= 2 && result.AccountTokens >= 2 && result.Throttles >= 1 && result.EmailOutbox >= 1, result.ToString());
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var sessions = await db.Sessions.Where(x => x.UserId == profile.Id).Select(x => x.Id).ToListAsync();
+            Assert.Equal(new[] { live.SessionId, revokedRecently.Id }.Order(), sessions.Order());
+            Assert.False(await db.RefreshTokens.AnyAsync(x => x.SessionId == revokedLongAgo.Id));
+            Assert.True(await db.RefreshTokens.AnyAsync(x => x.SessionId == live.SessionId));
+            Assert.Equal(new[] { pending.Id }, await db.AccountTokens.Where(x => x.UserId == profile.Id && x.Purpose == AccountTokenPurpose.ResetPassword).Select(x => x.Id).ToListAsync());
+            Assert.False(await db.AccountThrottles.AnyAsync(x => x.KeyHash == deadThrottle.KeyHash));
+            Assert.True(await db.AccountThrottles.AnyAsync(x => x.KeyHash == liveThrottle.KeyHash));
+            Assert.False(await db.EmailOutbox.AnyAsync(x => x.Id == oldMail.Id));
+            Assert.True(await db.EmailOutbox.AnyAsync(x => x.Id == recentMail.Id));
+        }
+
+        // The live session keeps working, including refresh.
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("api/v1/users/me")).StatusCode);
+        await PostAsync<TokenPair>(client, "auth/refresh", new TokenRequest(live.RefreshToken));
+    }
+
+    [Fact]
+    public async Task SyncCompactionKeepsPullsConvergentFromAnyCursor()
+    {
+        using var client = fixture.CreateClient(NextAddress());
+        var device = Guid.NewGuid();
+        await LoginNewAsync(client, device);
+        var profile = await ReadAsync<Profile>(await client.GetAsync("api/v1/users/me"));
+        SyncMutation Change(Guid id, MutationOperation operation, long version, string? name) => new(Guid.NewGuid(), "Category",
+            id, operation, version, name is null ? null : JsonSerializer.SerializeToElement(new CategoryInput(name), Json), null, device);
+        async Task Push(params SyncMutation[] mutations) =>
+            Assert.All(await PushAsync(client, mutations), x => Assert.True(x.Applied, x.Detail));
+        async Task<List<SyncItem>> PullAll(long after)
+        {
+            var items = new List<SyncItem>();
+            for (;;)
+            {
+                var page = await ReadAsync<SyncPage>(await client.GetAsync($"api/v1/sync/pull?after={after}&pageSize=2"));
+                items.AddRange(page.Items);
+                after = page.NextCursor;
+                if (!page.HasMore)
+                    return items;
+            }
+        }
+
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+        var c = Guid.NewGuid();
+        await Push(Change(a, MutationOperation.Create, 0, "A1"), Change(a, MutationOperation.Update, 1, "A2"),
+            Change(b, MutationOperation.Create, 0, "B1"), Change(a, MutationOperation.Update, 2, "A3"),
+            Change(b, MutationOperation.Delete, 1, null), Change(c, MutationOperation.Create, 0, "C1"));
+        // Everything so far is older than the compaction age; one more change of C stays recent.
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var past = fixture.Clock.GetUtcNow() - MaintenanceService.SyncCompactionAge - TimeSpan.FromDays(10);
+            await db.SyncChanges.Where(x => x.UserId == profile.Id).ExecuteUpdateAsync(x => x.SetProperty(s => s.CreatedAt, past));
+        }
+        await Push(Change(c, MutationOperation.Update, 1, "C2"));
+
+        var before = await PullAll(0);
+        Assert.Equal(7, before.Count);
+        var expected = Apply(new(), before);
+        // Clients that stopped after A's first change and after B's creation, both rows that compaction removes.
+        var cursors = new[] { before.First(x => x.EntityId == a).Cursor, before.First(x => x.EntityId == b).Cursor };
+        var partial = cursors.Select(cursor => Apply(new(), before.Where(x => x.Cursor <= cursor))).ToArray();
+
+        var result = await fixture.App.Services.GetRequiredService<MaintenanceService>().RunAsync(CancellationToken.None);
+        Assert.True(result.SyncChanges >= 4, result.ToString());
+        await using (var scope = fixture.App.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var remaining = await db.SyncChanges.Where(x => x.UserId == profile.Id).OrderBy(x => x.Cursor).ToListAsync();
+            Assert.Equal(new[] { (a, 3L, false), (b, 2L, true), (c, 2L, false) },
+                remaining.Select(x => (x.EntityId, x.Version, x.Deleted)).OrderBy(x => x.EntityId == a ? 0 : x.EntityId == b ? 1 : 2));
+            Assert.DoesNotContain(remaining, x => cursors.Contains(x.Cursor));
+        }
+
+        // Bootstrap and pulls from compacted cursors reach the same state; B still arrives as a delete.
+        var after = await PullAll(0);
+        Assert.Equal(expected, Apply(new(), after));
+        Assert.Contains(after, x => x.EntityId == b && x.Deleted);
+        for (var i = 0; i < cursors.Length; i++)
+        {
+            var delta = await PullAll(cursors[i]);
+            Assert.Equal(expected, Apply(partial[i], delta));
+            Assert.Contains(delta, x => x.EntityId == b && x.Deleted);
+        }
+
+        // Cursors beyond the user's feed still require a bootstrap.
+        var latest = (await ReadAsync<SyncStatus>(await client.GetAsync("api/v1/sync/status"))).LatestCursor;
+        Assert.Equal(before.Max(x => x.Cursor), latest);
+        Assert.Empty(await PullAll(latest));
+        var beyond = await client.GetAsync($"api/v1/sync/pull?after={latest + 1000}");
+        Assert.Equal(HttpStatusCode.Conflict, beyond.StatusCode);
+        Assert.Contains("invalid_cursor", await beyond.Content.ReadAsStringAsync());
+    }
+
+    // Applies pulled items the way the mobile client does: older versions are ignored and deletes remove the entity.
+    private static SortedDictionary<Guid, (long Version, string Payload)> Apply(
+        SortedDictionary<Guid, (long Version, string Payload)> state, IEnumerable<SyncItem> items)
+    {
+        var result = new SortedDictionary<Guid, (long Version, string Payload)>(state);
+        var versions = new Dictionary<Guid, long>(state.Select(x => KeyValuePair.Create(x.Key, x.Value.Version)));
+        foreach (var item in items)
+        {
+            if (versions.TryGetValue(item.EntityId, out var known) && item.Version < known)
+                continue;
+            versions[item.EntityId] = item.Version;
+            if (item.Deleted)
+                result.Remove(item.EntityId);
+            else
+                result[item.EntityId] = (item.Version, item.Payload.GetRawText());
+        }
+        return result;
+    }
+
+    private async Task<List<EmailOutboxMessage>> OutboxAsync(string recipient)
+    {
+        await using var scope = fixture.App.Services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<AppDbContext>().EmailOutbox.AsNoTracking()
+            .Where(x => x.Recipient == recipient).OrderBy(x => x.CreatedAt).ToListAsync();
+    }
+
+    private static async Task EventuallyAsync(Func<Task<bool>> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!await condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Condition was not met within 10 seconds.");
+            await Task.Delay(50);
+        }
+    }
+
+    private sealed class ManualClock(DateTimeOffset start) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = start;
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     [Fact]
@@ -618,13 +935,13 @@ public sealed class ApiTests(ApiFixture fixture) : IClassFixture<ApiFixture>
             UserId = profile.Id, DeviceId = Guid.NewGuid(), MutationId = Guid.NewGuid(), Fingerprint = "test", Result = "{}",
             CreatedAt = createdAt
         };
-        var old = Receipt(now - ReceiptCleanup.Retention - TimeSpan.FromDays(1));
+        var old = Receipt(now - MaintenanceService.ReceiptRetention - TimeSpan.FromDays(1));
         var recent = Receipt(now - TimeSpan.FromDays(1));
         await using var scope = fixture.App.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         db.MutationReceipts.AddRange(old, recent);
         await db.SaveChangesAsync();
-        Assert.True(await fixture.App.Services.GetRequiredService<ReceiptCleanup>().PruneAsync(CancellationToken.None) >= 1);
+        Assert.True((await fixture.App.Services.GetRequiredService<MaintenanceService>().RunAsync(CancellationToken.None)).Receipts >= 1);
         Assert.False(await db.MutationReceipts.AnyAsync(x => x.MutationId == old.MutationId));
         Assert.True(await db.MutationReceipts.AnyAsync(x => x.MutationId == recent.MutationId));
     }

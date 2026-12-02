@@ -55,7 +55,11 @@ public sealed class SyncService(AppDbContext db, WorkService work, TimeProvider 
     public async Task<SyncPage> PullAsync(Guid user, long after, int size, CancellationToken ct)
     {
         var feed = db.SyncChanges.AsNoTracking().Where(x => x.UserId == user);
-        if (after > 0 && !await feed.AnyAsync(x => x.Cursor == after, ct))
+        // Compaction may have removed the change a client's cursor points at, so any cursor up to the user's latest one is
+        // valid: the latest change of every entity changed after it is still in the feed. A cursor beyond the user's feed
+        // was never issued to this user (or the feed was reset) and needs a bootstrap. The query is filtered by user, so a
+        // cursor cannot expose other users' changes.
+        if (after < 0 || (after > 0 && after > (await feed.MaxAsync(x => (long?)x.Cursor, ct) ?? 0)))
             throw ApiException.Conflict("invalid_cursor", "Restart synchronization with bootstrap.");
 
         var rows = await feed.Where(x => x.Cursor > after).OrderBy(x => x.Cursor).Take(size + 1).ToListAsync(ct);
