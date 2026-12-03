@@ -188,6 +188,7 @@ app.UseRateLimiter();
 app.UseAuthorization();
 app.MapControllers();
 app.MapAppLinks(config);
+app.MapLegalPages(config);
 app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
 app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
 

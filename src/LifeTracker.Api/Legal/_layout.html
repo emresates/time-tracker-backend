@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}} · Timelance</title>
+<style>
+  :root { color-scheme: light dark; --bg:#F7F8FC; --card:#FFFFFF; --text:#141833; --muted:#5B6185; --line:#E3E6F2; --accent:#3F6BFF; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#070B24; --card:#11173A; --text:#F4F6FF; --muted:#A9B0D6; --line:#232A55; --accent:#7FA0FF; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header { background:linear-gradient(135deg,#0B1A6B,#070B24 60%,#2A1660); color:#F4F6FF; padding:40px 20px 32px; }
+  header .wrap, main { max-width:760px; margin:0 auto; }
+  header .brand { font-weight:700; letter-spacing:.2px; opacity:.85; }
+  header h1 { margin:8px 0 4px; font-size:30px; line-height:1.2; }
+  header p { margin:0; opacity:.7; font-size:14px; }
+  nav { margin-top:16px; font-size:14px; }
+  nav a { color:#9FD9FF; margin-right:14px; }
+  main { padding:24px 20px 60px; }
+  article { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:8px 24px 24px; }
+  h2 { font-size:19px; margin:28px 0 8px; }
+  p, li { color:var(--text); } .muted { color:var(--muted); font-size:14px; }
+  a { color:var(--accent); }
+  ul { padding-left:20px; }
+  [data-lang] { display:none; } [data-lang].active { display:block; }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="brand">Timelance</div>
+  <h1 data-title-tr="{{TITLE_TR}}" data-title-en="{{TITLE_EN}}">{{TITLE}}</h1>
+  <nav><a href="?lang=tr">Türkçe</a><a href="?lang=en">English</a></nav>
+</div></header>
+<main>{{BODY}}</main>
+<script>
+  var q = new URLSearchParams(location.search).get('lang');
+  var lang = q === 'en' || q === 'tr' ? q : ((navigator.language || 'tr').toLowerCase().indexOf('tr') === 0 ? 'tr' : 'en');
+  document.documentElement.lang = lang;
+  document.querySelectorAll('[data-lang="' + lang + '"]').forEach(function (el) { el.classList.add('active'); });
+  var h = document.querySelector('h1'); h.textContent = h.getAttribute('data-title-' + lang);
+  document.title = h.textContent + ' · Timelance';
+</script>
+</body>
+</html>

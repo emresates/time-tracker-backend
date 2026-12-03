@@ -14,4 +14,8 @@
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.3" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="10.2.3" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Privacy policy and terms of use, served at /privacy and /terms. -->
+    <None Update="Legal\*.html" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>
