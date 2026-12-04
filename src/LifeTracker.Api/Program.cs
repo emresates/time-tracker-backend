@@ -167,6 +167,9 @@ if (args.Contains("--migrate", StringComparer.Ordinal))
     return;
 }
 
+// TEMPORARY (Development only): /debug/ip shows the proxy chain; remove once ReverseProxy settings are final.
+if (app.Environment.IsDevelopment())
+    app.UseProxyDiagnosticsCapture();
 app.UseForwardedHeaders();
 app.UseSecurityHeaders();
 app.UseHealthRestriction(config);
@@ -189,6 +192,8 @@ app.UseAuthorization();
 app.MapControllers();
 app.MapAppLinks(config);
 app.MapLegalPages(config);
+if (app.Environment.IsDevelopment())
+    app.MapProxyDiagnostics();
 app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
 app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
 
